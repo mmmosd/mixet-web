@@ -90,7 +90,7 @@ if [[ ! -d "$release" ]]; then
     tar --extract --gzip --strip-components=1 --no-same-owner --directory "$staging/source"
   (
     cd "$staging/source"
-    npm ci --omit=dev --no-audit --no-fund
+    ONNXRUNTIME_NODE_INSTALL_CUDA=${ONNXRUNTIME_NODE_INSTALL_CUDA:-skip} npm ci --omit=dev --no-audit --no-fund
     npm run check
     ln -s "$library/.env" .env
     ln -s "$library/data" data
