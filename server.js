@@ -1943,7 +1943,10 @@ app.use(express.json({ limit: '5mb' }));
 app.use('/api', sessionMiddleware);
 // index.html is never cached and references app.js/styles.css with ?v=<version>, so a browser can not
 // keep running an old app.js against a new page after an update.
-const indexHtml = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8').replaceAll('__APP_VERSION__', APP_VERSION);
+const revisionPath = path.join(ROOT, '.mixet-revision');
+const revision = fs.existsSync(revisionPath) ? fs.readFileSync(revisionPath, 'utf8').trim() : '';
+const assetVersion = /^[0-9a-f]{40}$/.test(revision) ? `${APP_VERSION}-${revision.slice(0, 12)}` : APP_VERSION;
+const indexHtml = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8').replaceAll('__APP_VERSION__', assetVersion);
 app.get(['/', '/index.html'], (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.type('html').send(indexHtml);

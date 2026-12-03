@@ -1,0 +1,48 @@
+name: Web CI and deployment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  web-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --omit=dev
+      - run: npm run check
+      - run: bash -n ops/deploy.sh
+      - name: Start the web server and check the current page
+        run: |
+          scratch=$(mktemp -d)
+          HOST=127.0.0.1 PORT=43111 DATA_DIR="$scratch/data" APP_PASSWORD="$(openssl rand -hex 24)" \
+            node server.js >"$scratch/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:43111/healthz >/dev/null 2>&1; then
+              version=$(node -p "require('./package.json').version")
+              page=$(curl -fsS --max-time 2 http://127.0.0.1:43111/)
+              grep -Fq "app.js?v=${version}\"" <<<"$page"
+              exit
+            fi
+            sleep 1
+          done
+          cat "$scratch/server.log"
+          exit 1
+      - name: Mark the main commit as deployable
+        if: github.event_name == 'push'
+        run: |
+          printf 'Production can fetch commit `%s` when this workflow succeeds.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

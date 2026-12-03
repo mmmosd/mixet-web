@@ -1,0 +1,9 @@
+[Unit]
+Description=Check GitHub for a verified mixet-web release
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target

@@ -4,6 +4,8 @@ Ubuntu 서버에서 실행하는 셀프 호스팅 음악 라이브러리입니�
 
 Windows와 macOS용 데스크톱 앱은 [mixet-desktop](https://github.com/mmmosd/mixet-desktop) 저장소에 있습니다.
 
+수정 제안은 [기여 가이드](CONTRIBUTING.md)를 따라 PR로 보내 주세요.
+
 > 본인이 제작했거나 다운로드·보관 권한을 가진 콘텐츠에 사용하세요. 서비스는 DRM, 비공개 콘텐츠 또는 로그인 제한을 우회하지 않습니다.
 
 ## 주요 기능

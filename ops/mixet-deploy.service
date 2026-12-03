@@ -1,0 +1,8 @@
+[Unit]
+Description=Deploy the latest verified mixet-web commit
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.local/share/mixet-deploy/deploy.env
+ExecStart=/bin/bash %h/.local/share/mixet-deploy/deploy.sh
+TimeoutStartSec=10min
