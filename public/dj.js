@@ -112,6 +112,44 @@ const TRACK_SHORTCUTS = [
 const PHRASE_NAMES = { intro: 'Intro', build: 'Up', drop: 'Chorus', break: 'Down', outro: 'Outro' };
 const phraseName = label => PHRASE_NAMES[label === 'verse' ? 'build' : label] || label;
 
+function xmlAttributes(fields) {
+  return Object.entries(fields).map(([name, value]) => {
+    if (value == null || value === '' || (typeof value === 'number' && !Number.isFinite(value))) return '';
+    // XML 1.0 forbids some code points even when escaped. Keep attribute whitespace on round trips.
+    const text = String(value).replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '');
+    return ` ${name}="${escapeHtml(text).replace(/[\t\n\r]/g, char => `&#${char.charCodeAt(0)};`)}"`;
+  }).join('');
+}
+
+// The versioned mixet format uses the track timeline in seconds, as shown in the editor.
+function trackMetadataXml(name, files, scope) {
+  const lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+    `<mixet${xmlAttributes({ version: 1, scope, name, timeUnit: 'seconds' })}>`];
+  for (const file of files) {
+    const bpm = Number(file.grid?.bpm) || Number(file.bpm) || null;
+    lines.push(`  <track${xmlAttributes({
+      title: file.title, artist: file.artist, filename: file.relative || file.name, duration: file.duration > 0 ? file.duration : null,
+      bpm, key: file.key, camelot: file.camelot, energy: file.energy
+    })}>`);
+    const precise = file.precise;
+    if (file.grid || precise?.markers?.length) {
+      lines.push(`    <beatGrid${xmlAttributes({ firstBeat: file.grid?.firstBeat, steady: precise?.steady, bpmMin: precise?.bpmMin, bpmMax: precise?.bpmMax })}>`);
+      for (const { time, bpm, beat, beats } of precise?.markers || []) {
+        lines.push(`      <tempoMarker${xmlAttributes({ time, bpm, beat, beats })}/>`);
+      }
+      lines.push('    </beatGrid>');
+    }
+    for (const { slot, time, end, label, color } of file.cues || []) {
+      lines.push(`    <cue${xmlAttributes({ slot, time, end, label, color })}/>`);
+    }
+    for (const { label, start, end, startBar, bars } of precise?.phrases || []) {
+      lines.push(`    <phrase${xmlAttributes({ label, start, end, startBar, bars })}/>`);
+    }
+    lines.push('  </track>');
+  }
+  return `${lines.join('\n')}\n</mixet>\n`;
+}
+
 const dj = {
   /* ---------- Precise grid analysis ---------- */
   // Asks whether phrases (intro, build-up, drop, ...) should be analysed too. Returns true, false or
@@ -1366,11 +1404,29 @@ const dj = {
   saveTrack() { this.flushTrack(false); },
 
 
-  /* ---------- Serato / rekordbox export ---------- */
+  /* ---------- Export ---------- */
+  downloadMetadata(name, files, scope) {
+    if (!files.length) return toast('내보낼 곡이 없습니다.', 'error');
+    const xml = trackMetadataXml(name, files, scope);
+    const filename = (name || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '');
+    const url = URL.createObjectURL(new Blob([xml], { type: 'application/xml;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${filename || 'mixet'}-metadata.xml`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
   /* Export to rekordbox (hot cues and loops, with the "mixet 적용" script that sets up the playlist) or
      Serato (the tracks, with the grid, waveform overview, hot cues and loops inside each MP3). */
   exportItem(kind, target, id = null) {
     const folder = state.folderData?.folder;
+    if (target === 'metadata') {
+      const file = kind === 'file' ? knownFile(id) : null;
+      if (kind === 'file') return this.downloadMetadata(file?.title, file ? [file] : [], 'track');
+      return this.downloadMetadata(folder?.name, state.folderData?.files || [], 'mixset');
+    }
     const name = kind === 'file' ? state.folderData?.files.find(item => item.id === id)?.title : folder?.name;
     const link = document.createElement('a');
     link.href = kind === 'file' ? `/api/files/${encodeURIComponent(id)}/export/${target}` : `/api/folders/${encodeURIComponent(folder.id)}/export/${target}`;
