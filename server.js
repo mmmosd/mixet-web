@@ -11,6 +11,7 @@ import { seratoTaggedMp3, seratoOverview, rekordboxFragment, readSeratoCues, wit
 import { addAbortSignal, Readable, Transform } from 'node:stream';
 import { once } from 'node:events';
 import { cleanPlan, buildTimeline, publicTimeline, streamMix } from './mix-render.js';
+import { ncsHost, ncsSource, listNcsTracks, downloadNcsTrack } from './ncs-download.js';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import os from 'node:os';
@@ -53,6 +54,7 @@ const AUTH_SECRET_PATH = path.join(DATA_DIR, 'auth-secret');
 // Netscape-format cookies of the user's own YouTube account, used by yt-dlp for age-restricted
 // or sign-in-gated uploads. Registered from the web UI or pointed to with YTDLP_COOKIES.
 const COOKIES_PATH = path.resolve(process.env.YTDLP_COOKIES || path.join(DATA_DIR, 'youtube-cookies.txt'));
+const NCS_GUEST_COOKIE_PATH = path.join(DATA_DIR, 'ncs-guest-cookie');
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE_BIN = process.env.FFPROBE_PATH || (path.basename(FFMPEG_BIN).toLowerCase().startsWith('ffmpeg')
   ? path.join(path.dirname(FFMPEG_BIN), path.basename(FFMPEG_BIN).replace(/^ffmpeg/i, 'ffprobe'))
@@ -61,7 +63,7 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.36.0';
+const APP_VERSION = '4.37.0';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
 // Analyses run side by side in worker threads: by default a quarter of the cores, at most 3, plus one
@@ -197,12 +199,15 @@ function platformFromInfo(info, fallbackUrl = '') {
   if (extractor.includes('youtube')) return 'YouTube';
   try {
     const host = new URL(fallbackUrl).hostname.toLowerCase();
+    if (ncsHost(host)) return 'NCS';
     if (host.includes('soundcloud.com')) return 'SoundCloud';
     if (host === 'youtu.be' || host.includes('youtube.com')) return 'YouTube';
   } catch { /* no usable source URL */ }
   return '플랫폼 확인 필요';
 }
 function isPlaylistTask(task) {
+  const ncs = ncsSource(task?.sourceUrl);
+  if (ncs) return ncs.playlist;
   if (task?.mode === 'playlist') return true;
   if (task?.mode === 'single') return false;
   try {
@@ -301,7 +306,10 @@ async function loadState() {
   state.tasks = state.tasks.filter(task => {
     // Tracks that were already saved stay saved; only the ones in progress start again.
     for (const item of Array.isArray(task.items) ? task.items : []) if (item.status === 'downloading') item.status = 'pending';
-    if (activeTask(task)) task.message = '서버가 재시작되어 이어서 받습니다.';
+    if (activeTask(task)) {
+      task.message = '서버가 재시작되어 이어서 받습니다.';
+      if (Number(state.settings.ncsRetryAt) > Date.now() && task.items?.some(isNcsItem)) updateTaskProgress(task);
+    }
     return activeTask(task);
   });
   state.failedTracks = state.failedTracks.filter(item => folderById(item.folderId));
@@ -466,9 +474,11 @@ function upsertFailedTrack(task, item, error) {
   return entry;
 }
 function resolveFailedTracks(folderId, sourceKey) {
-  const sourceId = String(sourceKey || '').split(':').slice(1).join(':');
+  const [platform, ...parts] = String(sourceKey || '').split(':');
+  const sourceId = parts.join(':');
   if (!sourceId) return;
-  state.failedTracks = state.failedTracks.filter(entry => !(entry.folderId === folderId && entry.sourceId === sourceId));
+  state.failedTracks = state.failedTracks.filter(entry => !(entry.folderId === folderId && entry.sourceId === sourceId &&
+    (!entry.platform || entry.platform.toLowerCase() === platform)));
 }
 function publicFailedTrack(entry) {
   const retryTask = entry.retryTaskId ? taskById(entry.retryTaskId) : null;
@@ -506,13 +516,20 @@ function publicFolder(folder) {
   };
 }
 
-function validateSourceUrl(rawUrl) {
+function validateSourceUrl(rawUrl, { allowNcs = false } = {}) {
   if (typeof rawUrl !== 'string' || rawUrl.length > 3000) return { ok: false, error: 'URL을 입력해 주세요.' };
   let parsed;
   try { parsed = new URL(rawUrl.trim()); } catch { return { ok: false, error: '올바른 URL 형식이 아닙니다.' }; }
   if (parsed.protocol !== 'https:') return { ok: false, error: '보안을 위해 HTTPS 링크만 사용할 수 있습니다.' };
   if (parsed.username || parsed.password || (parsed.port && parsed.port !== '443')) return { ok: false, error: '로그인 정보 또는 별도 포트가 포함된 URL은 사용할 수 없습니다.' };
-  if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return { ok: false, error: 'YouTube 또는 SoundCloud 링크만 사용할 수 있습니다.' };
+  if (allowNcs && ncsHost(parsed.hostname)) {
+    const source = ncsSource(parsed);
+    if (source) return { ok: true, url: source.url };
+    return { ok: false, error: 'NCS 곡 또는 플레이리스트 페이지의 링크를 입력해 주세요.' };
+  }
+  if (!ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return {
+    ok: false, error: allowNcs ? 'YouTube, SoundCloud 또는 NCS 링크만 사용할 수 있습니다.' : 'YouTube 또는 SoundCloud 링크만 사용할 수 있습니다.'
+  };
   parsed.hash = parsed.hash || '';
   return { ok: true, url: parsed.toString() };
 }
@@ -765,7 +782,7 @@ async function storeAudioFile(sourcePath, folderId, desiredName, source = 'uploa
     uploader: String(metadata.uploader || '').trim().slice(0, 180),
     platform: metadata.platform || '',
     sourceKey: metadata.sourceKey || '',
-    sourceUrl: validateSourceUrl(String(metadata.sourceUrl || '')).ok ? String(metadata.sourceUrl) : '',
+    sourceUrl: validateSourceUrl(String(metadata.sourceUrl || ''), { allowNcs: true }).ok ? String(metadata.sourceUrl) : '',
     coverStorageName: cover?.coverStorageName || '',
     coverSize: cover?.coverSize || 0,
     coverSquare: Boolean(cover?.coverSquare),
@@ -1539,21 +1556,35 @@ function folderTrackKeys(folderId) {
 async function expandTask(task) {
   Object.assign(task, { status: 'downloading', progress: 0, message: '곡 목록을 확인하는 중', updatedAt: nowIso() });
   let items = [];
+  const ncs = ncsSource(task.sourceUrl);
   // SoundCloud share links (on.soundcloud.com/...) do not show whether they point to a set or to one
   // track, so they are always listed first. Treating a set behind such a link as one track used to
   // download it in a single yt-dlp run, which stopped for good at the first broken track.
   const shareLink = /^(on|go)\.soundcloud\.com$/i.test((() => { try { return new URL(task.sourceUrl).hostname; } catch { return ''; } })());
-  if (isPlaylistTask(task) || shareLink) {
+  if (ncs || isPlaylistTask(task) || shareLink) {
     // Long playlists take a while to list (SoundCloud pages through its API), hence the long timeout.
-    const listed = await runMetadataProbe({ ...task, mode: task.mode === 'playlist' ? 'playlist' : 'auto' }, { flat: true, timeoutMs: 600000 });
+    let listed;
+    try {
+      listed = ncs
+        ? await runNcsRequest(task.id, signal => listNcsTracks(ncs, { signal, single: task.mode === 'single' }))
+        : await runMetadataProbe({ ...task, mode: task.mode === 'playlist' ? 'playlist' : 'auto' }, { flat: true, timeoutMs: 600000 });
+    } catch (error) {
+      if (activeTask(task)) {
+        upsertFailedTrack(task, fallbackFailedItem(task), error.message);
+        task.items = [];
+      }
+      return;
+    }
+    if (!activeTask(task)) return;
     // One entry is a single track: it keeps the plain single-link handling below.
-    const entries = listed.length > 1 || isPlaylistTask(task) ? listed : [];
+    const entries = ncs || listed.length > 1 || isPlaylistTask(task) ? listed : [];
     const known = folderTrackKeys(task.folderId);
     items = entries.map((entry, index) => ({
       key: String(index + 1), url: entry.sourceUrl, mode: 'single', sourceId: entry.sourceId,
       title: entry.title.includes('정보를 확인할 수 없는') ? '' : entry.title, artist: entry.artist || '',
       thumbnail: entry.thumbnail || '', duration: entry.duration, platform: entry.platform,
-      playlistIndex: entry.playlistIndex ?? index + 1, status: entry.sourceUrl ? 'pending' : 'failed'
+      playlistIndex: ncs ? entry.playlistIndex ?? task.playlistIndex ?? null : entry.playlistIndex ?? index + 1,
+      status: entry.sourceUrl ? 'pending' : 'failed'
     }));
     // Tracks already in the mixset (for example when the same playlist is added again to fetch what
     // was missing) are not downloaded again.
@@ -1562,6 +1593,10 @@ async function expandTask(task) {
       if (item.status === 'pending' && ((key && known.keys.has(key)) || known.urls.has(item.url))) {
         item.status = 'done';
         item.skipped = true;
+        if (ncs) {
+          state.failedTracks = state.failedTracks.filter(entry => !(entry.folderId === task.folderId &&
+            (entry.id === task.failedTrackId || entry.sourceUrl === item.url)));
+        }
       }
     }
     // A listed track without any address cannot be downloaded; it is kept as a failed track
@@ -1597,7 +1632,10 @@ function updateTaskProgress(task) {
   task.totalItems = items.length;
   task.doneItems = done;
   const paused = soundcloudPaused() && items.some(item => item.status === 'pending' && isSoundcloudItem(item));
-  const pauseNote = paused ? `SoundCloud가 요청을 막아 ${soundcloudResumeLabel()}에 자동으로 이어서 받습니다` : '';
+  const ncsRetryAt = Number(state.settings?.ncsRetryAt);
+  const ncsPaused = ncsRetryAt > Date.now() && items.some(item => item.status === 'pending' && isNcsItem(item));
+  const pauseNote = ncsPaused ? `NCS 일일 한도에 도달해 ${new Date(ncsRetryAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' })}에 이어서 받습니다` :
+    paused ? `SoundCloud가 요청을 막아 ${soundcloudResumeLabel()}에 자동으로 이어서 받습니다` : '';
   if (items.length === 1) task.message = running[0]?.message || pauseNote || (failed ? '실패' : '대기 중');
   else task.message = [`${done}/${items.length}곡 완료`, failed ? `실패 ${failed}곡` : '', running.length ? `${running.length}곡 받는 중` : (pauseNote || '대기 중')].filter(Boolean).join(' · ');
   task.updatedAt = nowIso();
@@ -1610,6 +1648,27 @@ function updateTaskProgress(task) {
 const SOUNDCLOUD_GAP_MS = 4000;
 const SOUNDCLOUD_PAUSES_MIN = [10, 20, 40, 60];
 const soundcloudThrottle = { lastStart: 0, pauseUntil: 0, level: 0, timer: null };
+const NCS_DAILY_WAIT_MS = 24 * 60 * 60 * 1000;
+let ncsDownloading = false;
+let ncsRetryTimer = null;
+function isNcsItem(item) { return item.platform === 'NCS' || Boolean(ncsSource(item.url)); }
+function ncsMayStart() {
+  if (ncsDownloading) return false;
+  const remaining = Number(state.settings?.ncsRetryAt) - Date.now();
+  if (!(remaining > 0)) return true;
+  if (!ncsRetryTimer) ncsRetryTimer = setTimeout(() => {
+    ncsRetryTimer = null;
+    pumpQueue();
+  }, remaining + 500).unref();
+  return false;
+}
+async function runNcsRequest(id, request) {
+  const controller = new AbortController();
+  activeProcesses.set(id, { kill: () => controller.abort() });
+  try {
+    return await request(AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]));
+  } finally { activeProcesses.delete(id); }
+}
 function isSoundcloudItem(item) {
   return item.platform === 'SoundCloud' || /(^|\.)soundcloud\.com$/i.test((() => { try { return new URL(item.url).hostname; } catch { return ''; } })());
 }
@@ -1679,7 +1738,16 @@ async function downloadItem(task, item) {
   updateTaskProgress(task);
   schedulePersist();
   const run = trackRun(task, item);
+  const ncs = ncsSource(run.sourceUrl);
+  if (ncs && folderFiles(task.folderId).some(file => file.sourceKey === `ncs:${ncs.slug}` || file.sourceUrl === ncs.url)) {
+    if (task.failedTrackId) state.failedTracks = state.failedTracks.filter(entry => entry.id !== task.failedTrackId);
+    item.status = 'done';
+    delete item.message;
+    delete item.progress;
+    return;
+  }
   const workDir = path.join(TASK_TMP_DIR, task.id, item.key);
+  const ncsOutput = path.join(workDir, 'track.mp3');
   await fsp.rm(workDir, { recursive: true, force: true });
   await fsp.mkdir(workDir, { recursive: true });
   let exitCode = 1;
@@ -1687,10 +1755,15 @@ async function downloadItem(task, item) {
   let outputs = [];
   const completedOutputPaths = new Set();
   try {
-    exitCode = await runYtDlp(run, workDir);
+    if (ncs) {
+      await runNcsRequest(run.id, signal => downloadNcsTrack(ncs, ncsOutput, {
+        signal, guestCookiePath: NCS_GUEST_COOKIE_PATH, sessionCookie: process.env.NCS_DOWNLOAD_COOKIE
+      }));
+      exitCode = 0;
+    } else exitCode = await runYtDlp(run, workDir);
     // Second attempt for YouTube with other player clients. The download archive makes it skip
     // every track that already succeeded, so only the failed ones are tried again.
-    if (exitCode !== 0 && activeTask(task) && /youtu\.?be/i.test(run.sourceUrl)) {
+    if (!ncs && exitCode !== 0 && activeTask(task) && /youtu\.?be/i.test(run.sourceUrl)) {
       run.failedItemsSoFar = 0;
       item.message = '다른 방식으로 다시 시도하는 중';
       exitCode = await runYtDlp(run, workDir, { fallback: true });
@@ -1702,9 +1775,20 @@ async function downloadItem(task, item) {
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
     return;
   }
+  if (startupError?.code === 'NCS_DAILY_LIMIT') {
+    state.settings ||= {};
+    state.settings.ncsRetryAt = Date.now() + NCS_DAILY_WAIT_MS;
+    item.status = 'pending';
+    delete item.message;
+    delete item.progress;
+    for (const pending of state.tasks.filter(activeTask)) updateTaskProgress(pending);
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    return;
+  }
   let fatalError = '';
   try {
     if (startupError) {
+      if (ncs) throw startupError;
       throw new Error(startupError.code === 'ENOENT'
         ? 'yt-dlp 실행 파일을 찾을 수 없습니다. yt-dlp 설치와 YTDLP_PATH를 확인하세요.'
         : `다운로드 프로세스 실행 실패: ${startupError.message}`);
@@ -1717,8 +1801,10 @@ async function downloadItem(task, item) {
     const prepared = [];
     for (const output of outputs) {
       if (!activeTask(task)) break;
-      const metadata = await readDownloadedMetadata(workDir, output);
-      if (!metadata.hasInfo) {
+      const metadata = ncs ? {
+        title: item.title, artist: item.artist, platform: 'NCS', sourceUrl: ncs.url, sourceKey: `ncs:${ncs.slug}`
+      } : await readDownloadedMetadata(workDir, output);
+      if (!ncs && !metadata.hasInfo) {
         if (!probedMetadata) probedMetadata = await probeTaskMetadata(run);
         const outputId = (path.basename(output).match(/\[([^\]]+)\]\.mp3$/i) || [])[1] || '';
         const fromProbe = probedMetadata.find(entry => entry.sourceId === outputId);
@@ -1731,7 +1817,7 @@ async function downloadItem(task, item) {
           if (fromProbe.playlistIndex != null) metadata.playlistIndex = fromProbe.playlistIndex;
         }
       }
-      metadata.artist = metadata.artist || ANONYMOUS_ARTIST;
+      if (!ncs) metadata.artist = metadata.artist || ANONYMOUS_ARTIST;
       prepared.push({ output, metadata });
     }
     // Save in playlist order, so the default order of the mixset follows the YouTube/SoundCloud playlist.
@@ -1743,7 +1829,8 @@ async function downloadItem(task, item) {
       metadata.batchSeq = run.batchSeq;
       if (run.playlistIndex != null) metadata.playlistIndex = run.playlistIndex;
       item.message = '저장하는 중';
-      await storeAudioFile(output, task.folderId, cleanYtDlpName(path.basename(output)), 'link', metadata);
+      const name = ncs ? sanitizeName(`${[metadata.artist, metadata.title].filter(Boolean).join(' - ') || ncs.slug}.mp3`) : cleanYtDlpName(path.basename(output));
+      await storeAudioFile(output, task.folderId, name, 'link', metadata);
       completedOutputPaths.add(output);
     }
   } catch (error) {
@@ -1773,7 +1860,7 @@ async function downloadItem(task, item) {
     // Such a track goes back into the queue, with a pause, up to three more times before it counts as
     // failed. Errors that another try cannot fix (private, removed, paid, blocked) fail at once.
     const reason = run.itemErrors?.[item.sourceId] || fatalError || conciseDownloadError(run, exitCode);
-    const permanent = /비공개|삭제되었거나|유료|저작권|지역에서|지원하지 않는|연령 제한/.test(reason);
+    const permanent = /비공개|삭제되었거나|삭제된 곡|유료|저작권|지역에서|지원하지 않는|연령 제한/.test(reason);
     if (!permanent && (item.attempts || 0) < 3) {
       item.attempts = (item.attempts || 0) + 1;
       item.retryAt = Date.now() + item.attempts * 30000;
@@ -1818,7 +1905,7 @@ function finishTaskIfDone(task) {
 
 // Fills in title/cover for failed tracks that were stored without them (for example by older versions).
 async function enrichFailedTracks() {
-  const pending = state.failedTracks.filter(entry => entry.sourceUrl && entry.mode !== 'playlist' && (!entry.title || !entry.thumbnail));
+  const pending = state.failedTracks.filter(entry => entry.sourceUrl && !ncsSource(entry.sourceUrl) && entry.mode !== 'playlist' && (!entry.title || !entry.thumbnail));
   for (const entry of pending) {
     const [item] = await runMetadataProbe({ sourceUrl: entry.sourceUrl, mode: 'single' }, { timeoutMs: 45000 });
     if (!item || !state.failedTracks.includes(entry)) continue;
@@ -1847,11 +1934,16 @@ function pumpQueue() {
     for (const item of task.items) {
       if (runningJobs.size >= MAX_ACTIVE_DOWNLOADS) return;
       if (item.status !== 'pending' || item.retryAt > Date.now()) continue;
+      const ncs = isNcsItem(item);
+      if (ncs && !ncsMayStart()) continue;
       if (isSoundcloudItem(item)) {
         if (!soundcloudMayStart()) continue;
         soundcloudThrottle.lastStart = Date.now();
       }
-      startJob(`${task.id}:${item.key}`, task, () => downloadItem(task, item));
+      if (ncs) ncsDownloading = true;
+      startJob(`${task.id}:${item.key}`, task, async () => {
+        try { await downloadItem(task, item); } finally { if (ncs) ncsDownloading = false; }
+      });
     }
   }
 }
@@ -3806,7 +3898,7 @@ app.post('/api/folders/:id/links', async (req, res, next) => {
     const links = String(req.body?.links || '').split(/[\r\n]+/).map(link => link.trim()).filter(Boolean);
     if (!links.length) return res.status(400).json({ error: '링크를 한 개 이상 입력하세요.' });
     const mode = sourceMode(req.body?.mode);
-    const validated = links.map((link, index) => ({ index, result: validateSourceUrl(link) }));
+    const validated = links.map((link, index) => ({ index, result: validateSourceUrl(link, { allowNcs: true }) }));
     const invalid = validated.filter(item => !item.result.ok);
     if (invalid.length) return res.status(400).json({ error: invalid.map(item => `${item.index + 1}번째 링크: ${item.result.error}`).join('\n') });
     const created = validated.map(item => ({
@@ -4342,7 +4434,7 @@ app.post('/api/failed/:id/retry', async (req, res, next) => {
     if (!folderById(entry.folderId)) return res.status(404).json({ error: '믹셋을 찾을 수 없습니다.' });
     const current = entry.retryTaskId ? taskById(entry.retryTaskId) : null;
     if (current && activeTask(current)) return res.status(409).json({ error: '이미 다시 받는 중입니다.' });
-    const validation = validateSourceUrl(String(req.body?.url || entry.sourceUrl || '').trim());
+    const validation = validateSourceUrl(String(req.body?.url || entry.sourceUrl || '').trim(), { allowNcs: true });
     if (!validation.ok) return res.status(400).json({ error: validation.error });
     const changedUrl = validation.url !== entry.sourceUrl;
     const task = {
@@ -4375,7 +4467,7 @@ app.post('/api/folders/:id/failed/retry-all', async (req, res, next) => {
       task.sourceUrl
     ]));
     const entries = folderFailedTracks(folder.id)
-      .filter(entry => entry.sourceUrl && entry.mode !== 'playlist' && validateSourceUrl(entry.sourceUrl).ok && !retrying.has(entry.sourceUrl))
+      .filter(entry => entry.sourceUrl && entry.mode !== 'playlist' && validateSourceUrl(entry.sourceUrl, { allowNcs: true }).ok && !retrying.has(entry.sourceUrl))
       .filter(entry => !(entry.retryTaskId && activeTask(taskById(entry.retryTaskId) || {})))
       .sort((a, b) => (Number(a.batchSeq) || 0) - (Number(b.batchSeq) || 0) || (a.playlistIndex ?? 1e9) - (b.playlistIndex ?? 1e9));
     if (!entries.length) return res.status(400).json({ error: '다시 받을 수 있는 실패한 곡이 없습니다.' });

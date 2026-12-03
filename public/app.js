@@ -2655,7 +2655,7 @@ async function retryAllFailed(button) {
 async function retryFailed(id) {
   const item = failedTrack(id);
   if (!item) return;
-  const url = await uiPrompt('같은 링크로 다시 받거나, 다른 YouTube · SoundCloud 링크로 바꿔 받을 수 있습니다.', item.sourceUrl, { title: '다시 받기', confirmLabel: '다시 받기' });
+  const url = await uiPrompt('같은 링크로 다시 받거나, 다른 YouTube · SoundCloud · NCS 링크로 바꿔 받을 수 있습니다.', item.sourceUrl, { title: '다시 받기', confirmLabel: '다시 받기' });
   if (url === null || !url.trim()) return;
   try {
     await api(`/api/failed/${encodeURIComponent(id)}/retry`, { method: 'POST', body: { url: url.trim() } });
