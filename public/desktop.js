@@ -517,6 +517,8 @@ async function openLocalMixset(name) {
       `<button class="btn btn-secondary" type="button" data-desktop="play-local-track" data-index="${index}" title="${escapeHtml(file.relative)}">${escapeHtml(file.title)}</button>`).join('');
     $('#localMixsetEmpty').hidden = Boolean(files.length);
     $('#localMixsetPlay').disabled = !files.length;
+    $('#localMixsetMetadata').disabled = !files.length;
+    $('#localMixsetMetadata').dataset.name = name;
     $('#localMixsetFolder').dataset.name = name;
     openModal($('#localMixsetModal'));
   } catch (error) { toast(error.message, 'error'); }
@@ -536,6 +538,7 @@ document.addEventListener('click', async event => {
     case 'open-root': return desktop.bridge.openLibrary('');
     case 'open-folder': return desktop.bridge.openLibrary(name);
     case 'open-local-mixset': return openLocalMixset(name);
+    case 'export-local-metadata': return dj.downloadMetadata(name, desktop.localTracks, 'mixset');
     case 'play-local-track': {
       closeModal($('#localMixsetModal'));
       const index = Number(button.dataset.index);

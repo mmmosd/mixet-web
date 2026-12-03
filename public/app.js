@@ -2345,6 +2345,7 @@ function openPlayerMenu(anchor) {
     <button data-action="queue-next" data-id="${escapeHtml(file.id)}">다음에 재생</button>
     <button data-action="queue-add" data-id="${escapeHtml(file.id)}">대기열에 추가</button>
     <button data-action="download-file" data-id="${escapeHtml(file.id)}">다운로드</button>
+    <button data-action="export-file" data-target="metadata" data-id="${escapeHtml(file.id)}">곡 정보 XML 다운로드</button>
     <button data-action="copy-file" data-id="${escapeHtml(file.id)}">다른 믹셋에 복사</button>
     <button data-action="edit-file" data-id="${escapeHtml(file.id)}">곡 메타데이터 수정</button>
     ${editable ? `<button data-action="player-edit-cues" data-id="${escapeHtml(file.id)}">곡 편집 (그리드·프레이즈·핫 큐)</button>` : ''}
@@ -2375,6 +2376,7 @@ function openTrackMenu(id, anchor) {
     ${folder?.mix?.enabled ? `<button data-action="mix-tempo" data-id="${escapeHtml(id)}">믹스 템포 설정</button>` : ''}
     <button data-action="export-file" data-target="serato" data-id="${escapeHtml(id)}">Serato로 내보내기</button>
     <button data-action="export-file" data-target="rekordbox" data-id="${escapeHtml(id)}">rekordbox로 내보내기</button>
+    <button data-action="export-file" data-target="metadata" data-id="${escapeHtml(id)}">곡 정보 XML 다운로드</button>
     <hr><button class="danger" data-action="delete-file" data-id="${escapeHtml(id)}">삭제</button>`);
 }
 function closeTrackMenu() { $('#trackMenu')?.remove(); }
@@ -3084,7 +3086,7 @@ document.addEventListener('click', async event => {
     case 'analyze-all': return dj.analyzeAll();
     case 'export-file': return dj.exportItem('file', actionEl.dataset.target, id);
     case 'export-folder':
-      // Serato / rekordbox (with a target), or the mixset as a plain ZIP.
+      // A format-specific export or the mixset as a plain audio ZIP.
       if (actionEl.dataset.target) return dj.exportItem('folder', actionEl.dataset.target);
       if (state.activeFolderId) window.location.href = `/api/folders/${encodeURIComponent(state.activeFolderId)}/export.zip?rating=1`;
       return undefined;

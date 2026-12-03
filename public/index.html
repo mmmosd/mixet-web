@@ -203,6 +203,7 @@
             </button>
             <div id="exportMenu" class="menu" role="menu" hidden>
               <button role="menuitem" data-action="export-folder">음원 ZIP<small>파일만 다운로드</small></button>
+              <button role="menuitem" data-action="export-folder" data-target="metadata">곡 정보 XML<small>BPM·그리드·키·큐 등 (음원 제외)</small></button>
               <button role="menuitem" data-action="export-folder" data-target="rekordbox">rekordbox<small>핫 큐·메모리 큐·루프 (재생 목록)</small></button>
               <button role="menuitem" data-action="export-folder" data-target="serato">Serato<small>그리드·파형·핫 큐가 든 음원 (MP3)</small></button>
             </div>
@@ -727,6 +728,7 @@
       <div class="dialog-foot">
         <button class="btn btn-secondary" type="button" data-desktop="close">닫기</button>
         <button id="localMixsetFolder" class="btn btn-secondary" type="button" data-desktop="open-folder">PC 폴더 열기</button>
+        <button id="localMixsetMetadata" class="btn btn-secondary" type="button" data-desktop="export-local-metadata">곡 정보 XML</button>
         <button id="localMixsetPlay" class="btn btn-primary" type="button" data-desktop="play-local-track">재생</button>
       </div>
     </div>
