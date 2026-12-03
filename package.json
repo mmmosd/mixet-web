@@ -1,0 +1,24 @@
+{
+  "name": "mixet",
+  "version": "4.36.0",
+  "private": true,
+  "description": "mixet: private self-hosted music library with track analysis and mixset ordering.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check": "node --check server.js && node --check audio-analysis.js && node --check waveform.js && node --check grid-analysis.js && node --check dj-export.js && node --check beat-this.js && node --check mix-render.js && node --check analysis-worker.js && node --check public/mix.js && node --check public/dj.js && node --check public/app.js && node --check public/desktop.js"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "dotenv": "^16.5.0",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "multer": "^2.0.2",
+    "onnxruntime-node": "1.20.1",
+    "yauzl": "^3.2.0"
+  }
+}
