@@ -226,11 +226,6 @@ async function checkSession() {
     showAuthenticated();
     // Opened on a mixset's address: load that mixset straight away, without showing Home first.
     const route = parseRoute();
-    if (route.view === 'local') {
-      await applyRoute();
-      void pollRefresh();
-      return;
-    }
     if (route.view === 'folder') {
       state.view = 'folder';
       state.activeFolderId = route.id;
@@ -251,10 +246,13 @@ async function refreshAll() {
       // The open mixset is gone (deleted or merged): its address is replaced by Home.
       if (state.view === 'folder') navigate('#/', { replace: true });
     } else {
-      state.folderData = await api(`/api/folders/${encodeURIComponent(state.activeFolderId)}`);
+      const id = state.activeFolderId;
+      const data = await api(`/api/folders/${encodeURIComponent(id)}`);
+      if (state.activeFolderId === id) state.folderData = data;
     }
   }
   renderApp();
+  if (pcTrackSource() !== desktop.trackSnapshot?.name) void refreshPcTracks();
 }
 function anyModalOpen() { return $$('.modal').some(modal => !modal.hidden); }
 // One poll at a time (while the server is unreachable a poll waits for it instead of piling up).
@@ -276,17 +274,13 @@ function renderIfChanged(key, signature, render) {
 }
 
 function renderApp() {
-  if (!state.cloud && state.view !== 'local') return;
-  if (state.cloud) renderSidebar();
-  const view = ['search', 'discover', 'discoverList', 'artist', 'trash', 'local'].includes(state.view) ? state.view : state.activeFolderId && state.folderData ? 'folder' : 'home';
-  const localNav = $('#navLocal');
-  localNav.classList.toggle('active', view === 'local');
-  if (view === 'local') localNav.setAttribute('aria-current', 'page');
-  else localNav.removeAttribute('aria-current');
+  if (!state.cloud) return;
+  renderSidebar();
+  const view = state.view === 'folder' && state.folderData ? 'folder'
+    : ['search', 'discover', 'discoverList', 'artist', 'trash'].includes(state.view) ? state.view : 'home';
   $('#artistView').hidden = view !== 'artist';
   $('#trashView').hidden = view !== 'trash';
   $('#dashboardView').hidden = view !== 'home';
-  $('#localView').hidden = view !== 'local';
   $('#folderView').hidden = view !== 'folder';
   $('#searchView').hidden = view !== 'search';
   $('#discoverView').hidden = view !== 'discover' && view !== 'discoverList';
@@ -294,7 +288,6 @@ function renderApp() {
   $('#discoverList').hidden = view !== 'discoverList';
   if (view === 'folder') renderFolder();
   else if (view === 'home') renderDashboard();
-  else if (view === 'local') renderLocalLibrary();
 }
 
 function renderSidebar() {
@@ -342,9 +335,21 @@ function renderDashboard() {
 function renderFolder() {
   const data = state.folderData;
   const folder = data.folder;
+  const shown = filesWithPcTracks(data);
+  const pcCount = shown.filter(file => file.local).length;
+  const count = folder.localOnly ? shown.length : folder.fileCount;
+  const bytes = folder.localOnly ? shown.reduce((sum, file) => sum + file.size, 0) : folder.sizeBytes;
+  $('#folderView').classList.toggle('pc-only-folder', Boolean(folder.localOnly));
+  $('#folderArt').disabled = Boolean(folder.localOnly);
+  $('#pcOpenMixset').hidden = !desktop.bridge?.openMixsetFolder && !folder.localOnly;
+  const upload = $('#pcUploadMixset');
+  upload.hidden = !folder.localOnly || !desktop.info?.serverUrl;
+  upload.dataset.name = folder.name;
+  upload.disabled = desktop.jobs.get(folder.name)?.status === 'uploading' || desktop.jobs.get(folder.name)?.status === 'queued';
+  if (folder.localOnly) $('#recommendSection').hidden = true;
   // Mix mode: the length of the whole mix, not the sum of the tracks.
   const mixLength = folder.mix?.enabled && !state.searchText.trim() ? mixTimes(visibleFiles().filter(file => file.duration)).total : null;
-  const subtitle = [`${folder.fileCount}곡`, mixLength != null ? `믹스 ${totalDurationLabel([{ duration: mixLength }])}` : totalDurationLabel(data.files), formatBytes(folder.sizeBytes),
+  const subtitle = [`${count}곡`, !folder.localOnly && pcCount ? `PC 미동기화 ${pcCount}곡` : '', mixLength != null ? `믹스 ${totalDurationLabel([{ duration: mixLength }])}` : totalDurationLabel(data.files), formatBytes(bytes),
     folder.storing ? `업로드 정리 중 ${folder.storing}곡` : '', folder.analyzingCount ? `BPM·키 분석 중 ${folder.analyzingCount}곡` : '', folder.mixAnalyzing ? `곡 분석 중 ${folder.mixAnalyzing}곡` : '', folder.failedCount ? `다운로드 실패 ${folder.failedCount}곡` : '']
     .filter(Boolean).join(' · ');
   renderIfChanged('folderHead', JSON.stringify([folder.id, folder.name, folder.coverUrl, folder.coverFileIds, subtitle]), () => {
@@ -424,14 +429,31 @@ function sortFiles(files) {
     return (order || a.title.localeCompare(b.title, 'ko', { numeric: true })) * state.sort.dir;
   });
 }
-function visibleFiles() {
-  return sortFiles((state.folderData?.files || []).filter(file => matchesSearch(`${file.title} ${file.artist} ${file.name} ${file.camelot} ${file.key}`)));
+function filesWithPcTracks(data) {
+  const local = pcTrackFiles(data.folder);
+  if (!local.length) return data.files;
+  const filesById = new Map(data.files.map(file => [file.id, file]));
+  const replacements = new Map();
+  const waiting = [];
+  for (const file of local) {
+    const remote = filesById.get(file.serverFileId);
+    if (remote && !file.editPending) continue;
+    const row = { ...file, pcStatus: pcTrackStatus(file, data.folder, filesById) };
+    if (remote) replacements.set(remote.id, row);
+    else waiting.push(row);
+  }
+  return [...data.files.map(file => replacements.get(file.id) || file), ...waiting];
+}
+function visibleFiles({ includeLocal = false } = {}) {
+  const data = state.folderData;
+  const files = data ? (includeLocal ? filesWithPcTracks(data) : data.files) : [];
+  return sortFiles(files.filter(file => matchesSearch(`${file.title} ${file.artist || ''} ${file.relative || file.name} ${file.camelot || ''} ${file.key || ''}`)));
 }
 function setSort(key, dir) {
   state.sort = { key: SORTERS[key] ? key : 'default', dir: dir === -1 ? -1 : 1 };
   // Saved per mixset on the server, so every mixset (and every device) keeps its own sort.
   const folder = state.folderData?.folder;
-  if (folder) {
+  if (folder && !folder.localOnly) {
     folder.sort = { ...state.sort };
     api(`/api/folders/${encodeURIComponent(folder.id)}/sort`, { method: 'PATCH', body: state.sort }).catch(error => toast(error.message, 'error'));
   }
@@ -522,14 +544,14 @@ function sortHeader(key, label, extra = '') {
 function renderTracks() {
   const data = state.folderData;
   const ordering = Boolean(data.folder.orderEnabled);
-  const files = visibleFiles();
+  const files = visibleFiles({ includeLocal: true });
   const failed = visibleFailedTracks();
   const canDrag = ordering && !state.searchText.trim() && state.sort.key === 'default';
   // Mix mode shows the transition between each track and the next (in the order shown, which is also
   // the playback order). Not while searching, since then neighbours in the list are not neighbours.
   const mixing = Boolean(data.folder.mix?.enabled) && !state.searchText.trim();
   // Mix mode: each track's time is how long it plays in the mix.
-  const times = mixing ? mixTimes(files.filter(file => file.duration)) : null;
+  const times = mixing ? mixTimes(visibleFiles().filter(file => file.duration)) : null;
   renderIfChanged('tracks', JSON.stringify([data.folder.id, files, failed, ordering, canDrag, state.sort, mixing && data.folder.mix, times && [...times.spans.values()].map(item => Math.round(item.span))]), () => {
     const list = $('#trackList');
     list.classList.toggle('ordering', canDrag);
@@ -539,35 +561,35 @@ function renderTracks() {
       empty.hidden = false;
       empty.innerHTML = state.searchText.trim()
         ? '<p>검색 결과가 없습니다.</p>'
-        : '<p>아직 곡이 없습니다.</p><button class="btn btn-primary" data-action="open-add">곡 추가</button>';
+        : `<p>아직 곡이 없습니다.</p>${data.folder.localOnly ? '' : '<button class="btn btn-primary" data-action="open-add">곡 추가</button>'}`;
       return;
     }
     $('#emptyFiles').hidden = true;
     const rows = files.map((file, index) => {
       const number = ordering ? (file.orderIndex || index + 1) : index + 1;
       return `
-      <div class="track${file.work ? ' is-working' : ''}" data-file-id="${escapeHtml(file.id)}" tabindex="0" role="button" aria-label="${escapeHtml(file.title)} 재생${file.work ? ` (${escapeHtml(file.work.label)} ${file.work.percent}%)` : ''}">
+      <div class="track${file.local ? ' pc-track' : ''}${file.work ? ' is-working' : ''}" data-file-id="${escapeHtml(file.id)}" tabindex="0" role="button" aria-label="${escapeHtml(file.title)} 재생${file.work ? ` (${escapeHtml(file.work.label)} ${file.work.percent}%)` : ''}">
         <div class="num"><span class="index">${number}</span><span class="play-glyph">${ICONS.play}</span><span class="eq"><i></i><i></i><i></i></span></div>
         <div class="t-main">
           ${coverThumb(file.coverUrl ? [file.coverUrl] : [])}
           <div class="t-text">
             <div class="t-title" title="${escapeHtml(file.name)}">${escapeHtml(file.title)}</div>
-            <div class="t-artist">${escapeHtml(file.artist || 'Anonymous Artist')}</div>
+            <div class="t-artist${file.local ? ' pc-track-meta' : ''}">${file.local ? `${file.artist ? `<span class="pc-track-artist">${escapeHtml(file.artist)}</span>` : ''}<span class="pc-track-status">${escapeHtml(file.pcStatus)}</span>` : escapeHtml(file.artist || 'Anonymous Artist')}</div>
             ${file.work ? `<div class="work-progress" data-percent="${file.work.percent}"><span class="work-bar"><i></i></span><span class="work-label">${escapeHtml(file.work.label)} ${file.work.percent}%</span></div>` : ''}
           </div>
         </div>
-        <div>${keyCell(file)}</div>
-        <div class="t-bpm right">${energyMeter(file)}${data.folder.mix?.enabled ? dj.mixBpmField(file) : bpmCell(file)}</div>
+        <div>${file.local ? '' : keyCell(file)}</div>
+        <div class="t-bpm right">${energyMeter(file)}${data.folder.mix?.enabled && !file.local ? dj.mixBpmField(file) : bpmCell(file)}</div>
         <div class="t-time right"${times?.spans.get(file.id) ? ` title="믹스에서 재생되는 길이 (원곡 ${escapeHtml(formatDuration(file.duration))})"` : ''}>${escapeHtml(formatDuration(times?.spans.get(file.id)?.span ?? file.duration))}</div>
         <div class="t-actions">
-          <a class="icon-btn" href="/api/files/${encodeURIComponent(file.id)}/download?rating=1" download title="다운로드" aria-label="다운로드">${ICONS.download}</a>
+          ${file.local ? '' : `<a class="icon-btn" href="/api/files/${encodeURIComponent(file.id)}/download?rating=1" download title="다운로드" aria-label="다운로드">${ICONS.download}</a>
           <button class="icon-btn" data-action="copy-file" data-id="${escapeHtml(file.id)}" title="다른 믹셋으로 복사" aria-label="다른 믹셋으로 복사">${ICONS.copy}</button>
-          <button class="icon-btn" data-action="edit-file" data-id="${escapeHtml(file.id)}" title="곡 메타데이터 수정 (제목·아티스트·앨범·커버)" aria-label="곡 메타데이터 수정">${ICONS.edit}</button>
-          <button class="icon-btn danger" data-action="delete-file" data-id="${escapeHtml(file.id)}" title="삭제" aria-label="삭제">${ICONS.trash}</button>
+          <button class="icon-btn danger" data-action="delete-file" data-id="${escapeHtml(file.id)}" title="삭제" aria-label="삭제">${ICONS.trash}</button>`}
+          ${!file.local || desktop.bridge?.openMixsetFolder ? `<button class="icon-btn" data-action="edit-file" data-id="${escapeHtml(file.id)}" title="곡 메타데이터 수정" aria-label="곡 메타데이터 수정">${ICONS.edit}</button>` : ''}
           <button class="icon-btn more" data-action="track-menu" data-id="${escapeHtml(file.id)}" title="더 보기" aria-label="더 보기">${ICONS.more}</button>
         </div>
-        ${canDrag ? `<button class="handle" data-drag-handle title="끌어서 순서 변경" aria-label="${escapeHtml(file.title)} 순서 변경 (위/아래 화살표)">${ICONS.grip}</button>` : ''}
-      </div>${data.folder.hotcue?.enabled || data.folder.mix?.enabled ? dj.trackChipHtml(file) : ''}${mixing && files[index + 1] ? mixer.chipHtml(data.folder, file, files[index + 1]) : ''}`;
+        ${canDrag && !file.local ? `<button class="handle" data-drag-handle title="끌어서 순서 변경" aria-label="${escapeHtml(file.title)} 순서 변경 (위/아래 화살표)">${ICONS.grip}</button>` : ''}
+      </div>${!file.local && (data.folder.hotcue?.enabled || data.folder.mix?.enabled) ? dj.trackChipHtml(file) : ''}${mixing && !file.local && files[index + 1] && !files[index + 1].local ? mixer.chipHtml(data.folder, file, files[index + 1]) : ''}`;
     }).join('');
     const failedSection = failed.length ? `
       <div class="failed-head"><span>다운로드 실패 ${failed.length}곡 <span class="muted">· 다시 받거나 파일로 대체할 때까지 여기에 남습니다.</span></span>
@@ -605,7 +627,7 @@ function updatePlayerTrack(file) {
   $('#playerTitle').textContent = file.title || file.name;
   $('#playerArtist').textContent = file.preview
     ? `${state.previewLoading ? '미리듣기 준비 중…' : '미리듣기'} · ${file.artist || file.platform}`
-    : (file.artist || 'Anonymous Artist');
+    : (file.artist || (file.local ? 'PC 음원' : 'Anonymous Artist'));
   const cover = $('#playerCover');
   if (file.coverUrl) {
     cover.src = file.coverUrl;
@@ -632,8 +654,9 @@ function updatePlayingState() {
   toggle.innerHTML = playing ? ICONS.pause : ICONS.play;
   toggle.title = playing ? '일시정지' : '재생';
   toggle.setAttribute('aria-label', toggle.title);
+  const playingPc = pcTrackFiles().find(file => file.id === state.playingFileId);
   $$('.track[data-file-id]').forEach(row => {
-    const current = row.dataset.fileId === state.playingFileId;
+    const current = row.dataset.fileId === state.playingFileId || row.dataset.fileId === playingPc?.serverFileId;
     row.classList.toggle('current', current);
     row.classList.toggle('playing', current && playing);
   });
@@ -648,7 +671,6 @@ function updatePlayingState() {
   const playAll = $('[data-action="play-all"]');
   playAll.innerHTML = folderPlaying ? ICONS.pause.replace('viewBox="0 0 16 16"', 'viewBox="-4 -4 24 24"') : ICONS.playBig;
   playAll.title = folderPlaying ? '일시정지' : '재생';
-  if (state.view === 'local') updatePcPlaying();
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = state.playingFileId ? (playing ? 'playing' : 'paused') : 'none';
 }
 
@@ -809,8 +831,12 @@ async function loadQueueTrack(index) {
 }
 
 async function playFile(id) {
-  if (state.playingFileId === id && audio.src) return togglePlayback();
-  const files = visibleFiles();
+  const playingPc = pcTrackFiles().find(file => file.id === state.playingFileId);
+  if ((state.playingFileId === id || playingPc?.serverFileId === id) && audio.src) return togglePlayback();
+  let files = visibleFiles({ includeLocal: true });
+  if (state.folderData?.folder.mix?.enabled) {
+    files = files.some(file => file.local && file.id === id) ? files.filter(file => file.local) : visibleFiles();
+  }
   const index = files.findIndex(file => file.id === id);
   if (index < 0) return;
   await startContext(files, index);
@@ -823,8 +849,10 @@ async function playList(files) {
 }
 async function playAll() {
   const folderId = state.folderData?.folder.id;
-  if (state.playingFileId && state.playQueue.some(file => file.folderId === folderId)) return togglePlayback();
-  await playList(visibleFiles());
+  const folder = state.folderData?.folder;
+  if (state.playingFileId && state.playQueue.some(file => file.folderId === folderId || file.local && (file.pcFolderId === folderId || folder?.localOnly && file.pcMixsetName === folder.name))) return togglePlayback();
+  const files = visibleFiles({ includeLocal: true });
+  await playList(folder?.mix?.enabled && state.folderData.files.length ? visibleFiles() : files);
 }
 async function playFolder(id) {
   try {
@@ -1064,11 +1092,7 @@ function parseRoute() {
   }
   if (parts[0] === 'artist') return { view: 'artist', url: new URLSearchParams(queryPart).get('url') || '' };
   if (parts[0] === 'trash') return { view: 'trash' };
-  if (parts[0] === 'local' && window.mixetDesktop) {
-    let name = '';
-    try { name = decodeURIComponent(parts[1] || ''); } catch { /* open the library for a malformed address */ }
-    return { view: 'local', name };
-  }
+  if (parts[0] === 'local' && parts[1] && desktop.bridge) return { view: 'pcMixset', name: decodeURIComponent(parts[1]) };
   if (parts[0] === 'discover' && parts[1] === 'list') return { view: 'discoverList', url: new URLSearchParams(queryPart).get('url') || '' };
   if (parts[0] === 'discover') return { view: 'discover', genre: decodeURIComponent(parts[1] || '') };
   return { view: 'home' };
@@ -1084,7 +1108,7 @@ async function applyRoute() {
   closeOpenDialogs();
   const route = parseRoute();
   if (route.view === 'folder') return showFolder(route.id);
-  if (route.view === 'local') return showLocal(route.name);
+  if (route.view === 'pcMixset') return showPcMixset(route.name);
   if (route.view === 'search') return showSearchPage(route.query, route.type);
   if (route.view === 'artist') return showArtist(route.url);
   if (route.view === 'trash') return showTrash();
@@ -1107,15 +1131,20 @@ async function showFolder(id) {
   state.activeFolderId = id;
   state.lastFolderId = id;
   if (changed) {
+    state.folderData = null;
     state.searchText = '';
     $('#fileSearch').value = '';
   }
   try {
-    state.folderData = await api(`/api/folders/${encodeURIComponent(id)}`);
+    const data = await api(`/api/folders/${encodeURIComponent(id)}`);
+    if (state.activeFolderId !== id) return;
+    state.folderData = data;
     renderApp();
+    void refreshPcTracks();
     if (changed) $('#mainContent').scrollTo({ top: 0 });
     void loadRecommendations(false);
   } catch (error) {
+    if (state.activeFolderId !== id) return;
     toast(error.message, 'error');
     state.activeFolderId = null;
     state.folderData = null;
@@ -2197,9 +2226,9 @@ async function saveOrder(ids) {
 /* ---------- File actions ---------- */
 /* ---------- Track edit (name and cover) ---------- */
 // A track by id: in the open mixset, or the one playing (which may be from another mixset).
-function knownFile(id) { return state.folderData?.files.find(item => item.id === id) || state.playQueue.find(item => item.id === id) || null; }
-function editingFile() { return knownFile(state.editFileId); }
-function editableName(file) { return state.folderData.folder.orderEnabled ? file.name.replace(/^\d{1,4} - /, '') : file.name; }
+function knownFile(id) { return state.folderData?.files.find(item => item.id === id) || pcTrackFiles().find(item => item.id === id) || queueFile(id); }
+function editingFile() { return state.editFile; }
+function editableName(file) { return !file.local && folderOf(file)?.orderEnabled ? file.name.replace(/^\d{1,4} - /, '') : file.name; }
 function renderEditCover(file) {
   $('#editTrackCover').innerHTML = file.coverUrl ? `<img src="${escapeHtml(file.coverUrl)}" alt="">` : ICONS.note;
   $('[data-action="edit-cover-remove"]').disabled = !file.coverUrl;
@@ -2207,28 +2236,33 @@ function renderEditCover(file) {
 function editFile(id) {
   const file = knownFile(id);
   if (!file) return;
-  state.editFileId = id;
+  state.editFile = file;
   $('#editTrackName').value = editableName(file);
   $('#editTrackArtist').value = file.artist && file.artist !== 'Anonymous Artist' ? file.artist : '';
   $('#editTrackError').textContent = '';
   // Album, genre and year come from the file's tags (or what was saved in mixet).
-  state.editTags = { album: '', genre: '', year: '' };
-  for (const key of ['Album', 'Genre', 'Year']) $(`#editTrack${key}`).value = '';
-  void api(`/api/files/${encodeURIComponent(id)}/tags`).then(tags => {
-    if (state.editFileId !== id) return;
+  const setTags = tags => {
+    if (state.editFile !== file) return;
     state.editTags = { album: tags.album || '', genre: tags.genre || '', year: tags.year || '' };
     $('#editTrackAlbum').value = state.editTags.album;
     $('#editTrackGenre').value = state.editTags.genre;
     $('#editTrackYear').value = state.editTags.year;
-  }).catch(() => {});
-  renderEditCover(file);
+  };
+  setTags(file.tags || {});
+  $('#editTrackHelp').textContent = file.local ? '변경 사항은 PC에 저장되며 서버에 연결되면 동기화됩니다.'
+    : '곡의 정보와 커버입니다. 박자·그리드·프레이즈·핫 큐는 “곡 편집”에서 바꿉니다. 저장하면 음원 파일의 태그에도 기록됩니다.';
+  $('#editTrackForm .edit-cover').hidden = Boolean(file.local);
+  if (!file.local) {
+    void api(`/api/files/${encodeURIComponent(id)}/tags`).then(setTags).catch(() => {});
+    renderEditCover(file);
+  }
   openModal($('#editTrackModal'));
   $('#editTrackName').focus();
 }
 function closeEditFile() {
   if (state.editBusy) return;
   closeModal($('#editTrackModal'));
-  state.editFileId = null;
+  state.editFile = null;
 }
 async function saveEditFile(event) {
   event.preventDefault();
@@ -2248,15 +2282,16 @@ async function saveEditFile(event) {
     if (value !== (state.editTags?.[key] || '')) body[key] = value;
   }
   try {
-    if (Object.keys(body).length) await api(`/api/files/${encodeURIComponent(file.id)}`, { method: 'PATCH', body });
+    if (Object.keys(body).length) await api(file.local ? file.id : `/api/files/${encodeURIComponent(file.id)}`, { method: 'PATCH', body });
     closeEditFile();
-    await refreshAll();
+    if (file.local) await refreshPcTracks();
+    else await refreshAll();
   } catch (error) { $('#editTrackError').textContent = error.message; }
 }
 // The cover changes right away (it is also written into the file), independent of the name.
 async function changeEditCover(request) {
   const file = editingFile();
-  if (!file || state.editBusy) return;
+  if (!file || file.local || state.editBusy) return;
   state.editBusy = true;
   $('#editTrackError').textContent = '';
   $('#editTrackCover').classList.add('loading');
@@ -2354,6 +2389,7 @@ function openFloatingMenu(anchor, html, align = 'right') {
 function openPlayerMenu(anchor) {
   const file = knownFile(state.playingFileId);
   if (!file) return;
+  if (file.local) return openPcTrackMenu(file, anchor, true);
   const folder = folderOf(file);
   const editable = Boolean(folder?.hotcue?.enabled || folder?.mix?.enabled);
   openFloatingMenu(anchor, `
@@ -2378,6 +2414,8 @@ async function editPlayingTrack(id) {
   return dj.openTrackEditor(id);
 }
 function openTrackMenu(id, anchor) {
+  const file = knownFile(id);
+  if (file?.local) return openPcTrackMenu(file, anchor);
   const folder = state.folderData?.folder;
   openFloatingMenu(anchor, `
     <button data-action="queue-next" data-id="${escapeHtml(id)}">다음에 재생</button>
@@ -2392,6 +2430,14 @@ function openTrackMenu(id, anchor) {
     <button data-action="export-file" data-target="serato" data-id="${escapeHtml(id)}">Serato로 내보내기</button>
     <button data-action="export-file" data-target="rekordbox" data-id="${escapeHtml(id)}">rekordbox로 내보내기</button>
     <hr><button class="danger" data-action="delete-file" data-id="${escapeHtml(id)}">삭제</button>`);
+}
+function openPcTrackMenu(file, anchor, fromPlayer = false) {
+  const id = escapeHtml(file.id);
+  openFloatingMenu(anchor, `
+    <button data-action="queue-next" data-id="${id}">다음에 재생</button>
+    <button data-action="queue-add" data-id="${id}">대기열에 추가</button>
+    ${desktop.bridge?.openMixsetFolder ? `<button data-action="edit-file" data-id="${id}">곡 메타데이터 수정</button>` : ''}
+    ${fromPlayer ? `<button data-desktop="open-local-mixset" data-name="${escapeHtml(file.pcMixsetName)}">믹셋으로 가기</button>` : ''}`, fromPlayer ? 'left' : 'right');
 }
 function closeTrackMenu() { $('#trackMenu')?.remove(); }
 function closeMenus() {
@@ -2414,7 +2460,7 @@ function startDrag(event, handle) {
   const list = $('#trackList');
   const main = $('#mainContent');
   const row = handle.closest('.track');
-  const rows = $$('.track', list);
+  const rows = $$('.track:not(.pc-track)', list);
   const ids = rows.map(item => item.dataset.fileId);
   const startIndex = rows.indexOf(row);
   const mids = rows.map(item => { const box = item.getBoundingClientRect(); return box.top + box.height / 2; });
@@ -3195,7 +3241,7 @@ document.addEventListener('keydown', event => {
   const handle = event.target.closest('[data-drag-handle]');
   if (handle && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     event.preventDefault();
-    const ids = $$('.track', $('#trackList')).map(item => item.dataset.fileId);
+    const ids = $$('.track:not(.pc-track)', $('#trackList')).map(item => item.dataset.fileId);
     const from = ids.indexOf(handle.closest('.track').dataset.fileId);
     const to = from + (event.key === 'ArrowUp' ? -1 : 1);
     if (to >= 0 && to < ids.length) {
@@ -3235,7 +3281,7 @@ document.addEventListener('keydown', event => {
 });
 
 syncSortControls();
-document.addEventListener('DOMContentLoaded', () => { void checkSession(); }, { once: true });
+checkSession();
 
 /* ---------- Editing workspace ----------
    The transition editor and the track editor open docked in the main area (not as dialogs), with the

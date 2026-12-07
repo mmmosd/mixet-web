@@ -63,7 +63,7 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.39.0';
+const APP_VERSION = '4.40.0';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
 // Analyses run side by side in worker threads: by default a quarter of the cores, at most 3, plus one

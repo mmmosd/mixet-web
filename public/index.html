@@ -33,9 +33,6 @@
       <button class="nav-item" data-action="home" id="navHome" aria-label="홈">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 10v11h6v-6h6v6h6V10z"/></svg><span>홈</span>
       </button>
-      <a class="nav-item desktop-only" id="navLocal" href="#/local" aria-label="내 PC" title="내 PC">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v12H3zm2 2v8h14V6zm3 12h8v2H8z"/></svg><span>내 PC</span>
-      </a>
       <button class="nav-item" data-action="open-search" id="navSearch" aria-label="검색">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a7 7 0 0 1 5.6 11.2l5.1 5.1-1.4 1.4-5.1-5.1A7 7 0 1 1 10 3zm0 2a5 5 0 1 0 0 10 5 5 0 0 0 0-10z"/></svg><span>검색</span>
       </button>
@@ -92,38 +89,6 @@
         <div id="emptyFolders" class="empty" hidden>
           <p>아직 믹셋이 없습니다.</p>
           <button class="btn btn-primary" data-action="new-folder">새 믹셋</button>
-        </div>
-      </section>
-
-      <section id="localView" class="desktop-only" aria-labelledby="pcLibraryTitle" hidden>
-        <header class="page-head pc-library-header">
-          <div><h1 id="pcLibraryTitle">내 PC</h1><p id="pcLibrarySummary" class="muted small"></p></div>
-          <div class="head-actions">
-            <button id="pcChooseLibrary" class="btn btn-secondary btn-small" type="button" data-desktop="choose">저장 경로 지정</button>
-            <button id="pcAddMixset" class="btn btn-primary btn-small" type="button" data-desktop="add" hidden>믹셋 추가</button>
-          </div>
-        </header>
-        <div id="pcLibraryLayout" class="pc-library-layout">
-          <section class="pc-mixsets" aria-label="PC 믹셋 목록">
-            <input id="pcMixsetSearch" class="input" type="search" placeholder="믹셋 찾기" autocomplete="off" aria-label="PC 믹셋 찾기">
-            <div id="pcMixsetList" class="pc-mixset-list"></div>
-          </section>
-          <section class="pc-library-detail" aria-label="PC 음원 목록">
-            <a class="btn btn-secondary btn-small pc-back" href="#/local" aria-label="PC 믹셋 목록으로">← 믹셋 목록</a>
-            <p id="pcTrackHint" class="muted pc-empty" role="status"></p>
-            <div id="pcTrackPanel" hidden>
-              <div class="pc-track-header">
-                <div><h2 id="pcTrackTitle" tabindex="-1"></h2><p id="pcTrackCount" class="muted small" aria-live="polite"></p></div>
-                <div class="head-actions">
-                  <button id="pcOpenFolder" class="btn btn-secondary btn-small" type="button" data-desktop="open-folder">PC 폴더 열기</button>
-                  <button id="pcPlayTracks" class="btn btn-primary btn-small" type="button" data-desktop="play-local-track" disabled>모두 재생</button>
-                </div>
-              </div>
-              <input id="pcTrackSearch" class="input" type="search" placeholder="곡 또는 하위 폴더 찾기" autocomplete="off" aria-label="PC 곡 또는 하위 폴더 찾기">
-              <div id="pcTracks" class="pc-track-list"></div>
-              <p id="pcTracksEmpty" class="muted pc-empty" role="status" hidden></p>
-            </div>
-          </section>
         </div>
       </section>
 
@@ -198,6 +163,8 @@
           <button class="btn btn-secondary" data-action="open-add">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg><span>추가</span>
           </button>
+          <button id="pcOpenMixset" class="btn btn-secondary desktop-only" type="button" data-desktop="open-mixset-folder" hidden>PC 폴더 열기</button>
+          <button id="pcUploadMixset" class="btn btn-primary desktop-only" type="button" data-desktop="upload-one" hidden>서버로 업로드</button>
           <div class="mode-group" role="group" aria-label="모드">
             <label class="switch" title="순서 조정: 곡을 끌어서 순서를 바꾸고 파일 이름에 번호를 붙입니다.">
               <input id="orderToggle" type="checkbox">
@@ -540,7 +507,7 @@
   <div id="editTrackModal" class="modal" hidden>
     <form id="editTrackForm" class="dialog dialog-small" role="dialog" aria-modal="true" aria-labelledby="editTrackTitle">
       <div class="dialog-head"><h2 id="editTrackTitle">곡 메타데이터 수정</h2></div>
-      <p class="muted small">곡의 정보와 커버입니다. 박자·그리드·프레이즈·핫 큐는 "곡 편집"에서 바꿉니다. 저장하면 음원 파일의 태그에도 기록됩니다.</p>
+      <p id="editTrackHelp" class="muted small"></p>
       <div class="edit-cover">
         <div id="editTrackCover" class="edit-cover-art"></div>
         <div class="edit-cover-actions">
