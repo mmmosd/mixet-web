@@ -207,6 +207,8 @@ function showLogin(message = '') {
   state.authenticated = false;
   if (state.pollTimer) clearInterval(state.pollTimer);
   state.pollTimer = null;
+  state.syncFeed?.close();
+  state.syncFeed = null;
   $('#appView').hidden = true;
   $('#loginView').hidden = false;
   $('#loginError').textContent = message;
@@ -218,6 +220,10 @@ function showAuthenticated() {
   $('#loginView').hidden = true;
   $('#appView').hidden = false;
   if (!state.pollTimer) state.pollTimer = setInterval(pollRefresh, 2500);
+  if (!window.mixetDesktop && !state.syncFeed) {
+    state.syncFeed = new EventSource('/api/sync/events');
+    state.syncFeed.addEventListener('sync', requestSyncRefresh);
+  }
 }
 async function checkSession() {
   initTheme();
@@ -238,18 +244,22 @@ async function checkSession() {
 
 async function refreshAll() {
   if (!state.authenticated) return;
+  const id = state.activeFolderId;
+  const folderRequest = id && api(`/api/folders/${encodeURIComponent(id)}`).then(data => ({ data }), error => ({ error }));
   const cloud = await api('/api/cloud');
   state.cloud = cloud;
-  if (state.activeFolderId) {
-    if (!cloud.folders.some(folder => folder.id === state.activeFolderId)) {
+  if (id && state.activeFolderId === id) {
+    if (!cloud.folders.some(folder => folder.id === id)) {
       state.activeFolderId = null;
       state.folderData = null;
       // The open mixset is gone (deleted or merged): its address is replaced by Home.
       if (state.view === 'folder') navigate('#/', { replace: true });
     } else {
-      const id = state.activeFolderId;
-      const data = await api(`/api/folders/${encodeURIComponent(id)}`);
-      if (state.activeFolderId === id) state.folderData = data;
+      const result = await folderRequest;
+      if (state.activeFolderId === id) {
+        if (result.error) throw result.error;
+        state.folderData = result.data;
+      }
     }
   }
   renderApp();
@@ -259,10 +269,24 @@ async function refreshAll() {
 function anyModalOpen() { return $$('.modal').some(modal => !modal.hidden); }
 // One poll at a time (while the server is unreachable a poll waits for it instead of piling up).
 let polling = false;
+let syncRefreshTimer = null;
+let syncRefreshPending = false;
+function requestSyncRefresh() {
+  if (!state.authenticated || syncRefreshTimer) return;
+  if (polling) { syncRefreshPending = true; return; }
+  syncRefreshTimer = setTimeout(() => {
+    syncRefreshTimer = null;
+    void pollRefresh();
+  }, 60);
+}
 async function pollRefresh() {
   if (polling || !state.authenticated || state.dragging || state.pointerDown || anyModalOpen() || document.hidden) return;
   polling = true;
-  try { await refreshAll(); } catch { /* retried on the next poll */ } finally { polling = false; }
+  try { await refreshAll(); } catch { /* retried on the next poll */ }
+  finally {
+    polling = false;
+    if (syncRefreshPending) { syncRefreshPending = false; requestSyncRefresh(); }
+  }
 }
 
 /* ---------- Rendering ---------- */

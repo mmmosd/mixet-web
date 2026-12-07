@@ -63,7 +63,7 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.41.0';
+const APP_VERSION = '4.42.0';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
 const COVER_TAG_EXTENSIONS = new Set(['.mp3', '.flac', '.m4a']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
@@ -742,7 +742,7 @@ async function storeAudioFile(sourcePath, folderId, desiredName, source = 'uploa
   const stat = await fsp.stat(sourcePath);
   if (!stat.isFile() || stat.size <= 0) throw new Error('빈 파일이거나 일반 파일이 아닙니다.');
   // An uploaded file's own cover picture (embedded art) is taken out alongside the hashes and tags.
-  const [hash, audioHash, probe, embeddedCover] = await Promise.all([hashFile(sourcePath), audioContentHash(sourcePath), probeAudio(sourcePath),
+  const [hash, audioHash, probe, embeddedCover] = await Promise.all([metadata.verifiedUploadHash || hashFile(sourcePath), audioContentHash(sourcePath), probeAudio(sourcePath),
     !metadata.coverPath ? embeddedCoverOf(sourcePath) : null]);
   if (embeddedCover) metadata = { ...metadata, coverPath: embeddedCover };
   const taggedAnalysis = analysisFromTags(probe.tags);
@@ -2092,7 +2092,7 @@ app.get('/api/sync/events', (req, res) => {
     changeTimer = setTimeout(() => {
       changeTimer = null;
       write('event: sync\ndata: changed\n\n');
-    }, 400);
+    }, 60);
   }
   syncSubscribers.add(changed);
   const heartbeat = setInterval(() => write(': keepalive\n\n'), 15000);
@@ -2104,6 +2104,9 @@ app.get('/api/sync/events', (req, res) => {
     clearInterval(heartbeat);
   });
   write('event: sync\ndata: ready\n\n');
+});
+app.get('/api/sync/folders', (_req, res) => {
+  res.set('Cache-Control', 'no-store').json({ folders: state.folders.map(({ id, name }) => ({ id, name })) });
 });
 
 app.get('/api/session', (req, res) => {
@@ -4039,7 +4042,9 @@ async function storeUpload({ item, folderId, uploadId, batch, index }) {
       tally.duplicates += result.duplicates;
       tally.skipped += result.skipped;
     } else {
-      const result = await storeAudioFile(item.path, folderId, item.originalname, 'upload', { batchSeq: batch, playlistIndex: index, uploadSignature: uploadSignature(item.originalname, item.size) });
+      const result = await storeAudioFile(item.path, folderId, item.originalname, 'upload', {
+        batchSeq: batch, playlistIndex: index, uploadSignature: uploadSignature(item.originalname, item.size), verifiedUploadHash: item.verifiedUploadHash
+      });
       tally.fileId = result.file.id;
       if (result.duplicate) tally.duplicates += 1;
       else tally.added += 1;
@@ -4159,7 +4164,7 @@ app.post('/api/upload-sessions/:id/complete', async (req, res, next) => {
     const uploadId = String(req.body?.uploadId || '').slice(0, 64) || uid();
     const batchId = String(req.body?.batchId || uploadId).slice(0, 64);
     const index = Math.max(0, Math.min(1e9, Number(req.body?.index) || 0)) * 1000 + 1;
-    queueUpload({ item: { path: stored, originalname: session.name, size }, folderId: session.folderId, uploadId, batch: uploadBatchSeq(batchId), index });
+    queueUpload({ item: { path: stored, originalname: session.name, size, verifiedUploadHash: hash }, folderId: session.folderId, uploadId, batch: uploadBatchSeq(batchId), index });
     res.status(202).json({ ok: true, uploadId });
   } catch (error) { next(error); } finally {
     if (locked) locked.busy = false;

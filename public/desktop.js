@@ -264,8 +264,13 @@ function renderTransfer() {
 }
 function onDesktopEvent(event) {
   if (event.type === 'library-changed') {
-    clearTimeout(desktop.scanTimer);
-    desktop.scanTimer = setTimeout(() => { void refreshLocal(); void pollRefresh(); }, 300);
+    if (!desktop.scanTimer) desktop.scanTimer = setTimeout(() => {
+      desktop.scanTimer = null;
+      void refreshLocal();
+    }, 70);
+    requestSyncRefresh();
+  } else if (event.type === 'server-changed') {
+    requestSyncRefresh();
   } else if (event.type === 'live-sync') {
     desktop.sync = event;
     renderAutoSyncSetting();
