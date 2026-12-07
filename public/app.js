@@ -465,7 +465,8 @@ function filesWithPcTracks(data) {
   for (const file of local) {
     const remote = filesById.get(file.serverFileId);
     if (remote && !file.editPending) continue;
-    const row = { ...file, pcStatus: pcTrackStatus(file, data.folder, filesById) };
+    const pcStatus = pcTrackStatus(file, data.folder, filesById);
+    const row = { ...file, pcStatus, canTrashLocal: pcStatus === 'PC에만 보관' && Boolean(desktop.bridge?.trashRetainedTrack) };
     if (remote && file.fields) {
       if (!Object.hasOwn(file.fields, 'name')) { row.name = remote.name; row.title = remote.title; }
       if (!Object.hasOwn(file.fields, 'artist')) row.artist = remote.artist;
@@ -618,6 +619,7 @@ function renderTracks() {
           <button class="icon-btn" data-action="copy-file" data-id="${escapeHtml(file.id)}" title="다른 믹셋으로 복사" aria-label="다른 믹셋으로 복사">${ICONS.copy}</button>
           <button class="icon-btn danger" data-action="delete-file" data-id="${escapeHtml(file.id)}" title="삭제" aria-label="삭제">${ICONS.trash}</button>`}
           ${!file.local || desktop.bridge?.openMixsetFolder ? `<button class="icon-btn" data-action="edit-file" data-id="${escapeHtml(file.id)}" title="곡 메타데이터 수정" aria-label="곡 메타데이터 수정">${ICONS.edit}</button>` : ''}
+          ${file.canTrashLocal ? `<button class="icon-btn danger" data-action="delete-retained-track" data-id="${escapeHtml(file.id)}" title="PC에서 삭제" aria-label="PC에서 삭제">${ICONS.trash}</button>` : ''}
           <button class="icon-btn more" data-action="track-menu" data-id="${escapeHtml(file.id)}" title="더 보기" aria-label="더 보기">${ICONS.more}</button>
         </div>
         ${canDrag && !file.local ? `<button class="handle" data-drag-handle title="끌어서 순서 변경" aria-label="${escapeHtml(file.title)} 순서 변경 (위/아래 화살표)">${ICONS.grip}</button>` : ''}
@@ -2367,6 +2369,27 @@ function removeEditCover() {
 /* Deleted tracks go to the trash; the last deletions of this session can be undone with the toast's
    button or Ctrl+Z in the mixset (newest first). */
 const deletedTracks = [];
+function forgetDeletedTrack(id) {
+  if (state.playingFileId === id) { closePlayer(); return; }
+  queueForget(id);
+  const queued = state.playQueue.findIndex(item => item.id === id);
+  if (queued < 0) return;
+  state.playQueue.splice(queued, 1);
+  if (queued < state.playIndex) state.playIndex -= 1;
+}
+function retainedPcTrack(id) {
+  return state.folderData && filesWithPcTracks(state.folderData).find(file => file.id === id && file.canTrashLocal);
+}
+async function deleteRetainedTrack(id) {
+  const file = retainedPcTrack(id);
+  if (!file || !await uiConfirm(`“${file.title}”을 PC 휴지통으로 보냅니다.`, 'PC에서 곡 삭제', { danger: true, confirmLabel: '삭제' })) return;
+  try {
+    await desktop.bridge.trashRetainedTrack({ name: file.pcMixsetName, relative: file.relative, fileId: file.recordedFileId, version: file.version });
+    forgetDeletedTrack(id);
+    toast('PC 휴지통으로 이동했습니다.', 'success');
+    await refreshPcTracks();
+  } catch (error) { toast(desktopError(error), 'error'); }
+}
 async function deleteFile(id) {
   const file = state.folderData?.files.find(item => item.id === id);
   if (!file || !await uiConfirm(`“${file.title}”을 삭제합니다. 휴지통에서 30일 동안 복원할 수 있습니다.`, '곡 삭제', { danger: true, confirmLabel: '삭제' })) return;
@@ -2376,15 +2399,7 @@ async function deleteFile(id) {
       deletedTracks.push({ trashId: result.trashId, title: file.title, folderId: file.folderId });
       toast(`“${file.title}”을 삭제했습니다.`, 'success', { label: '되돌리기', run: () => undoDelete(result.trashId) });
     }
-    if (state.playingFileId === id) closePlayer();
-    else {
-      queueForget(id);
-      const queued = state.playQueue.findIndex(item => item.id === id);
-      if (queued >= 0) {
-        state.playQueue.splice(queued, 1);
-        if (queued < state.playIndex) state.playIndex -= 1;
-      }
-    }
+    forgetDeletedTrack(id);
     await refreshAll();
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -2486,7 +2501,8 @@ function openPcTrackMenu(file, anchor, fromPlayer = false) {
     <button data-action="queue-next" data-id="${id}">다음에 재생</button>
     <button data-action="queue-add" data-id="${id}">대기열에 추가</button>
     ${desktop.bridge?.openMixsetFolder ? `<button data-action="edit-file" data-id="${id}">곡 메타데이터 수정</button>` : ''}
-    ${fromPlayer ? `<button data-desktop="open-local-mixset" data-name="${escapeHtml(file.pcMixsetName)}">믹셋으로 가기</button>` : ''}`, fromPlayer ? 'left' : 'right');
+    ${fromPlayer ? `<button data-desktop="open-local-mixset" data-name="${escapeHtml(file.pcMixsetName)}">믹셋으로 가기</button>` : ''}
+    ${retainedPcTrack(file.id) ? `<hr><button class="danger" data-action="delete-retained-track" data-id="${id}">PC에서 삭제</button>` : ''}`, fromPlayer ? 'left' : 'right');
 }
 function closeTrackMenu() { $('#trackMenu')?.remove(); }
 function closeMenus() {
@@ -3179,7 +3195,7 @@ document.addEventListener('click', async event => {
   if (!actionEl) return;
   const { action, id } = actionEl.dataset;
   if (action !== 'folder-menu') $('#folderMenu').hidden = true;
-  if (['download-file', 'copy-file', 'edit-file', 'delete-file', 'grid-file', 'edit-cues', 'mix-tempo', 'export-file', 'player-edit-cues', 'player-open-folder'].includes(action)) closeTrackMenu();
+  if (['download-file', 'copy-file', 'edit-file', 'delete-file', 'delete-retained-track', 'grid-file', 'edit-cues', 'mix-tempo', 'export-file', 'player-edit-cues', 'player-open-folder'].includes(action)) closeTrackMenu();
   switch (action) {
     case 'home': return goHome();
     case 'open-search': return openSearchPage();
@@ -3259,6 +3275,7 @@ document.addEventListener('click', async event => {
     case 'edit-cover-pick': $('#editTrackCoverInput').click(); return;
     case 'edit-cover-remove': return removeEditCover();
     case 'delete-file': return deleteFile(id);
+    case 'delete-retained-track': return deleteRetainedTrack(id);
     case 'reanalyze': return reanalyze(id);
     case 'retry-failed': return retryFailed(id);
     case 'edit-transition': return mixer.openEditor(actionEl.dataset.from, actionEl.dataset.to);

@@ -541,7 +541,7 @@ code { padding: 1px 6px; border-radius: 4px; background: var(--surface-3); font-
   .track .t-main { gap: 8px; }
   .track .num, .t-bpm, .t-time { display: none; }
   .t-actions { opacity: 1; }
-  .t-actions .icon-btn:not(.more) { display: none; }
+  .t-actions .icon-btn:not(.more, [data-action="delete-retained-track"]) { display: none; }
   .t-actions .icon-btn.more { display: inline-flex; }
   .failed-row { grid-template-columns: minmax(0, 1fr); padding: 8px 4px; }
   .failed-row .num { display: none; }
