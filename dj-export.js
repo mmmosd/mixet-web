@@ -232,12 +232,14 @@ export function readSeratoCues(tag) {
 const escapeXml = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 export const XML_DIR_PLACEHOLDER = '__MIXET_DIR__';
 const KINDS = { '.mp3': 'MP3 File', '.wav': 'WAV File', '.flac': 'FLAC File', '.m4a': 'M4A File', '.aac': 'M4A File', '.aiff': 'AIFF File', '.aif': 'AIFF File', '.ogg': 'OGG File' };
-// tracks: [{ title, artist, name (file name), ext, size, duration, key, cues, stars (0–5) }]
 export function rekordboxFragment(tracks, playlistName) {
   const lines = [`PLAYLIST\t${escapeXml(playlistName)}`];
   for (const track of tracks) {
     lines.push(`    <TRACK TrackID="__ID__" Name="${escapeXml(track.title)}" Artist="${escapeXml(track.artist)}" Kind="${KINDS[track.ext] || 'MP3 File'}" Size="${track.size || 0}"`
       + ` TotalTime="${Math.round(track.duration || 0)}"${track.key ? ` Tonality="${escapeXml(track.key)}"` : ''}`
+      + ` Album="${escapeXml(track.album)}" Genre="${escapeXml(track.genre)}"`
+      + (track.year ? ` Year="${escapeXml(track.year)}"` : '')
+      + (track.bpm ? ` AverageBpm="${Number(track.bpm).toFixed(2)}"` : '')
       // rekordbox's rating: 0, 51, 102, 153, 204, 255 for 0–5 stars.
       + (track.stars ? ` Rating="${[0, 51, 102, 153, 204, 255][track.stars]}"` : '')
       + ` Location="${XML_DIR_PLACEHOLDER}/${escapeXml(encodeURIComponent(track.name))}">`);

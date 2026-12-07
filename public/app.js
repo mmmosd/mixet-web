@@ -116,6 +116,7 @@ function coverThumb(urls, className = '') {
 // An uploaded mixset cover wins; otherwise a mosaic of the first track covers.
 function folderCoverUrls(folder) {
   if (folder.coverUrl) return [folder.coverUrl];
+  if (folder.coverFileUrls) return folder.coverFileUrls;
   return (folder.coverFileIds || []).map(id => `/api/files/${encodeURIComponent(id)}/cover`);
 }
 function setSliderFill(slider) {
@@ -252,6 +253,7 @@ async function refreshAll() {
     }
   }
   renderApp();
+  refreshPlayingMetadata();
   if (pcTrackSource() !== desktop.trackSnapshot?.name) void refreshPcTracks();
 }
 function anyModalOpen() { return $$('.modal').some(modal => !modal.hidden); }
@@ -352,10 +354,11 @@ function renderFolder() {
   const subtitle = [`${count}곡`, !folder.localOnly && pcCount ? `PC 미동기화 ${pcCount}곡` : '', mixLength != null ? `믹스 ${totalDurationLabel([{ duration: mixLength }])}` : totalDurationLabel(data.files), formatBytes(bytes),
     folder.storing ? `업로드 정리 중 ${folder.storing}곡` : '', folder.analyzingCount ? `BPM·키 분석 중 ${folder.analyzingCount}곡` : '', folder.mixAnalyzing ? `곡 분석 중 ${folder.mixAnalyzing}곡` : '', folder.failedCount ? `다운로드 실패 ${folder.failedCount}곡` : '']
     .filter(Boolean).join(' · ');
-  renderIfChanged('folderHead', JSON.stringify([folder.id, folder.name, folder.coverUrl, folder.coverFileIds, subtitle]), () => {
+  const coverUrls = folderCoverUrls(folder);
+  renderIfChanged('folderHead', JSON.stringify([folder.id, folder.name, coverUrls, subtitle]), () => {
     $('#folderTitle').textContent = folder.name;
     $('#folderSubtitle').textContent = subtitle;
-    $('#folderArt').innerHTML = `${coverThumb(folderCoverUrls(folder))}<span class="folder-art-edit">커버 변경</span>`;
+    $('#folderArt').innerHTML = `${coverThumb(coverUrls)}<span class="folder-art-edit">커버 변경</span>`;
     $('[data-action="remove-cover"]').hidden = !folder.coverUrl;
   });
   $('#orderToggle').checked = Boolean(folder.orderEnabled);
@@ -439,6 +442,11 @@ function filesWithPcTracks(data) {
     const remote = filesById.get(file.serverFileId);
     if (remote && !file.editPending) continue;
     const row = { ...file, pcStatus: pcTrackStatus(file, data.folder, filesById) };
+    if (remote && file.fields) {
+      if (!Object.hasOwn(file.fields, 'name')) { row.name = remote.name; row.title = remote.title; }
+      if (!Object.hasOwn(file.fields, 'artist')) row.artist = remote.artist;
+      if (!file.coverEdited) row.coverUrl = remote.coverUrl;
+    }
     if (remote) replacements.set(remote.id, row);
     else waiting.push(row);
   }
@@ -623,6 +631,7 @@ function onAirDeck(type, handler) {
 }
 
 function updatePlayerTrack(file) {
+  state.playerMetadata = JSON.stringify([file.id, file.title, file.name, file.artist, file.coverUrl, state.previewLoading]);
   $('#playerBar').hidden = false;
   $('#playerTitle').textContent = file.title || file.name;
   $('#playerArtist').textContent = file.preview
@@ -645,6 +654,16 @@ function updatePlayerTrack(file) {
       artwork: file.coverUrl ? [{ src: file.coverUrl, sizes: '640x640', type: 'image/jpeg' }] : []
     });
   }
+}
+function refreshPlayingMetadata() {
+  if (!state.playingFileId) return;
+  const data = state.folderData;
+  const id = state.playingFileId;
+  const pc = pcTrackFiles().find(file => file.id === id || file.serverFileId === id && file.editPending);
+  const rows = data ? filesWithPcTracks(data) : [];
+  const file = rows.find(item => item.id === (pc?.id || id)) || rows.find(item => item.id === pc?.serverFileId);
+  if (!file || JSON.stringify([file.id, file.title, file.name, file.artist, file.coverUrl, state.previewLoading]) === state.playerMetadata) return;
+  updatePlayerTrack(file);
 }
 
 function updatePlayingState() {
@@ -2237,25 +2256,29 @@ function editFile(id) {
   const file = knownFile(id);
   if (!file) return;
   state.editFile = file;
+  state.editPcPath = pcEditPath(file);
   $('#editTrackName').value = editableName(file);
   $('#editTrackArtist').value = file.artist && file.artist !== 'Anonymous Artist' ? file.artist : '';
   $('#editTrackError').textContent = '';
   // Album, genre and year come from the file's tags (or what was saved in mixet).
-  const setTags = tags => {
+  const setTags = (tags, initial = false) => {
     if (state.editFile !== file) return;
-    state.editTags = { album: tags.album || '', genre: tags.genre || '', year: tags.year || '' };
-    $('#editTrackAlbum').value = state.editTags.album;
-    $('#editTrackGenre').value = state.editTags.genre;
-    $('#editTrackYear').value = state.editTags.year;
+    const values = { album: tags.album || '', genre: tags.genre || '', year: tags.year || '' };
+    for (const key of Object.keys(values)) {
+      const input = $(`#editTrack${key[0].toUpperCase()}${key.slice(1)}`);
+      if (initial || input.value === state.editTags?.[key]) input.value = values[key];
+    }
+    state.editTags = values;
   };
-  setTags(file.tags || {});
-  $('#editTrackHelp').textContent = file.local ? '변경 사항은 PC에 저장되며 서버에 연결되면 동기화됩니다.'
+  const pc = pcTrackFiles().find(track => track.id === state.editPcPath);
+  setTags(file.tags || pc?.tags || {}, true);
+  $('#editTrackHelp').textContent = state.editPcPath ? '곡 정보와 커버 변경은 PC에 저장되고 서버로 동기화됩니다.'
     : '곡의 정보와 커버입니다. 박자·그리드·프레이즈·핫 큐는 “곡 편집”에서 바꿉니다. 저장하면 음원 파일의 태그에도 기록됩니다.';
-  $('#editTrackForm .edit-cover').hidden = Boolean(file.local);
-  if (!file.local) {
+  $('#editTrackForm .edit-cover').hidden = file.local && !desktop.info?.trackCoverSync;
+  if (!file.local && pc?.tags?.album === undefined) {
     void api(`/api/files/${encodeURIComponent(id)}/tags`).then(setTags).catch(() => {});
-    renderEditCover(file);
   }
+  renderEditCover(file);
   openModal($('#editTrackModal'));
   $('#editTrackName').focus();
 }
@@ -2263,6 +2286,7 @@ function closeEditFile() {
   if (state.editBusy) return;
   closeModal($('#editTrackModal'));
   state.editFile = null;
+  state.editPcPath = '';
 }
 async function saveEditFile(event) {
   event.preventDefault();
@@ -2282,25 +2306,26 @@ async function saveEditFile(event) {
     if (value !== (state.editTags?.[key] || '')) body[key] = value;
   }
   try {
-    if (Object.keys(body).length) await api(file.local ? file.id : `/api/files/${encodeURIComponent(file.id)}`, { method: 'PATCH', body });
+    const pc = state.editPcPath;
+    if (Object.keys(body).length) await api(pc || `/api/files/${encodeURIComponent(file.id)}`, { method: 'PATCH', body });
     closeEditFile();
-    if (file.local) await refreshPcTracks();
+    if (pc) await refreshPcTracks();
     else await refreshAll();
   } catch (error) { $('#editTrackError').textContent = error.message; }
 }
 // The cover changes right away (it is also written into the file), independent of the name.
 async function changeEditCover(request) {
   const file = editingFile();
-  if (!file || file.local || state.editBusy) return;
+  if (!file || state.editBusy || file.local && !desktop.info?.trackCoverSync) return;
   state.editBusy = true;
   $('#editTrackError').textContent = '';
   $('#editTrackCover').classList.add('loading');
   try {
-    const result = await request(file);
-    const index = state.folderData.files.findIndex(item => item.id === file.id);
-    if (index >= 0) state.folderData.files[index] = result.file;
+    const pc = state.editPcPath;
+    const result = await request(`${pc || `/api/files/${encodeURIComponent(file.id)}`}/cover`);
     renderEditCover(result.file);
-    await refreshAll();
+    if (pc) await refreshPcTracks();
+    else await refreshAll();
   } catch (error) { $('#editTrackError').textContent = error.message; }
   finally {
     state.editBusy = false;
@@ -2310,10 +2335,10 @@ async function changeEditCover(request) {
 function uploadEditCover(image) {
   const formData = new FormData();
   formData.append('image', image);
-  return changeEditCover(file => api(`/api/files/${encodeURIComponent(file.id)}/cover`, { method: 'POST', body: formData }));
+  return changeEditCover(url => api(url, { method: 'POST', body: formData }));
 }
 function removeEditCover() {
-  return changeEditCover(file => api(`/api/files/${encodeURIComponent(file.id)}/cover`, { method: 'DELETE' }));
+  return changeEditCover(url => api(url, { method: 'DELETE' }));
 }
 /* Deleted tracks go to the trash; the last deletions of this session can be undone with the toast's
    button or Ctrl+Z in the mixset (newest first). */

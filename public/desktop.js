@@ -93,6 +93,11 @@ function pcTrackFiles(folder = state.folderData?.folder) {
   const source = pcTrackSource(folder);
   return source && desktop.trackSnapshot?.name === source ? desktop.trackSnapshot.files : [];
 }
+function pcEditPath(file) {
+  if (file.local) return file.id;
+  if (!desktop.info?.trackCoverSync || desktop.info.autoSync === false) return '';
+  return pcTrackFiles().find(track => track.serverFileId === file.id)?.id || '';
+}
 function pcTrackStatus(file, folder, filesById) {
   if (file.editPending) return '수정 동기화 대기';
   if (file.recordedFileId) return filesById.has(file.recordedFileId) ? 'PC 수정본' : 'PC에만 보관';
@@ -121,6 +126,7 @@ async function refreshPcTracks() {
     if (request !== desktop.trackRequest || state.view !== 'folder' || folder.id !== state.folderData?.folder.id || name !== pcTrackSource()) return;
     desktop.trackSnapshot = { name, files: files.map(file => ({ ...file, local: true, pcMixsetName: name, pcFolderId: folder.localOnly ? '' : folder.id })) };
     renderApp();
+    refreshPlayingMetadata();
   } catch {
     if (request === desktop.trackRequest && desktop.trackSnapshot?.name === name) {
       desktop.trackSnapshot = null;

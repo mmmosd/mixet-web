@@ -63,8 +63,9 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.40.0';
+const APP_VERSION = '4.41.0';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
+const COVER_TAG_EXTENSIONS = new Set(['.mp3', '.flac', '.m4a']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
 // Analyses run side by side in worker threads: by default a quarter of the cores, at most 3, plus one
 // slot kept for what the user is waiting on (an editor opened, a re-analysis asked for).
@@ -382,6 +383,15 @@ function schedulePersist() {
     persistState().catch(error => console.error('상태 저장 실패:', error));
   }, 700);
 }
+const coverVersion = file => [file.coverStorageName, file.coverUpdatedAt].filter(Boolean).join(':');
+function trackCoverUrl(file) {
+  return file.coverStorageName
+    ? `/api/files/${encodeURIComponent(file.id)}/cover?v=${encodeURIComponent(coverVersion(file))}`
+    : '';
+}
+function trackTags(file) {
+  return Object.fromEntries(['album', 'genre', 'year'].filter(key => file[key] !== undefined).map(key => [key, file[key]]));
+}
 function publicFile(file) {
   return {
     id: file.id, folderId: file.folderId, name: file.name, size: file.size, hash: file.hash,
@@ -413,7 +423,7 @@ function publicFile(file) {
     analysisState: isAnalyzed(file) ? 'done' : file.analysisError ? 'failed' : 'pending',
     orderIndex: Number.isFinite(Number(file.orderIndex)) ? Number(file.orderIndex) : null,
     hasCover: Boolean(file.coverStorageName),
-    coverUrl: file.coverStorageName ? `/api/files/${encodeURIComponent(file.id)}/cover${file.coverUpdatedAt ? `?v=${encodeURIComponent(file.coverUpdatedAt)}` : ''}` : '',
+    coverUrl: trackCoverUrl(file),
     extension: path.extname(file.name).slice(1).toUpperCase()
   };
 }
@@ -496,6 +506,8 @@ function publicFailedTrack(entry) {
 function publicFolder(folder) {
   const files = folderFiles(folder.id);
   const tasks = state.tasks.filter(task => task.folderId === folder.id);
+  const coverFiles = files.filter(file => file.coverStorageName)
+    .sort((a, b) => Number(a.orderIndex || 0) - Number(b.orderIndex || 0)).slice(0, 4);
   return {
     id: folder.id,
     name: folder.name,
@@ -513,8 +525,8 @@ function publicFolder(folder) {
     hotcue: { enabled: false, preset: 'empty', ...(folder.hotcue || {}), options: cueOptions(folder.hotcue?.options) },
     gridPhrases: Boolean(folder.gridPhrases),
     analyzingCount: files.filter(file => !isAnalyzed(file) && !file.analysisError).length,
-    coverFileIds: files.filter(file => file.coverStorageName)
-      .sort((a, b) => Number(a.orderIndex || 0) - Number(b.orderIndex || 0)).slice(0, 4).map(file => file.id)
+    coverFileIds: coverFiles.map(file => file.id),
+    coverFileUrls: coverFiles.map(trackCoverUrl)
   };
 }
 
@@ -788,6 +800,9 @@ async function storeAudioFile(sourcePath, folderId, desiredName, source = 'uploa
     coverStorageName: cover?.coverStorageName || '',
     coverSize: cover?.coverSize || 0,
     coverSquare: Boolean(cover?.coverSquare),
+    album: String(probe.tags.album || '').trim().slice(0, 180),
+    genre: String(probe.tags.genre || '').trim().slice(0, 180),
+    year: /^(\d{4})/.exec(probe.tags.date || probe.tags.year || '')?.[1] || '',
     size: stat.size,
     hash,
     // FFmpeg can rewrite the stored bytes. Keep the original upload identity separately.
@@ -835,15 +850,22 @@ async function seratoCuesOf(filePath) {
 }
 // Writes title, artist, BPM, key and the square cover into the audio file itself so that DJ software
 // and music players see the same metadata. Audio packets are copied unchanged (audioHash stays the same).
-async function writeAudioTags(file) {
+const tagWrites = new Map();
+function writeAudioTags(file) {
+  const previous = tagWrites.get(file.id) || Promise.resolve();
+  const write = previous.catch(() => {}).then(() => writeCurrentAudioTags(file));
+  tagWrites.set(file.id, write);
+  return write.finally(() => { if (tagWrites.get(file.id) === write) tagWrites.delete(file.id); });
+}
+async function writeCurrentAudioTags(file) {
   const ext = path.extname(file.storageName).toLowerCase();
-  if (!TAGGABLE_EXTENSIONS.has(ext)) return false;
+  if (!TAGGABLE_EXTENSIONS.has(ext) && !['.wav', '.m4a'].includes(ext)) return false;
   const sourcePath = path.join(FILES_DIR, file.storageName);
   if (!fs.existsSync(sourcePath)) return false;
   const storageName = file.storageName;
   const temporary = path.join(TMP_DIR, `${uid()}${ext}`);
-  const isOgg = ext === '.ogg' || ext === '.opus';
-  const coverPath = !isOgg && file.coverStorageName ? path.join(COVERS_DIR, file.coverStorageName) : '';
+  const supportsCover = COVER_TAG_EXTENSIONS.has(ext);
+  const coverPath = supportsCover && file.coverStorageName ? path.join(COVERS_DIR, file.coverStorageName) : '';
   const withCover = Boolean(coverPath && /\.(jpe?g|png)$/i.test(coverPath) && fs.existsSync(coverPath));
   const analyzed = isAnalyzed(file);
   const bpm = analyzed ? String(Math.round(Number(file.analysis.bpm))) : '';
@@ -853,7 +875,7 @@ async function writeAudioTags(file) {
   args.push('-map', '0:a');
   if (withCover) args.push('-map', '1:v', '-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)');
   // A removed cover is not copied over from the file either.
-  else if (!isOgg && !file.coverRemoved) args.push('-map', '0:v?');
+  else if (supportsCover && !file.coverRemoved) args.push('-map', '0:v?');
   args.push('-c', 'copy', '-map_metadata', '0',
     '-metadata', `title=${file.title || ''}`,
     '-metadata', `artist=${file.artist && file.artist !== ANONYMOUS_ARTIST ? file.artist : ''}`,
@@ -863,25 +885,28 @@ async function writeAudioTags(file) {
   if (file.genre !== undefined) args.push('-metadata', `genre=${file.genre}`);
   if (file.year !== undefined) args.push('-metadata', `date=${file.year}`);
   if (ext === '.mp3') args.push('-id3v2_version', '3');
+  if (ext === '.m4a') args.push('-f', 'mp4');
   if (analyzed && ext === '.mp3') args.push('-metadata', `TBPM=${bpm}`, '-metadata', `TKEY=${key}`);
   else if (analyzed) args.push('-metadata', `BPM=${bpm}`, '-metadata', `INITIALKEY=${key}`);
   args.push(temporary);
   const result = await runTool(FFMPEG_BIN, args, { timeoutMs: 180000 });
-  const current = fileById(file.id);
-  if (result.code !== 0 || !fs.existsSync(temporary) || !current || current.storageName !== storageName) {
+  if (result.code !== 0 || !fs.existsSync(temporary)) {
     await fsp.rm(temporary, { force: true }).catch(() => {});
     return false;
   }
   try {
-    await moveFile(temporary, sourcePath);
+    const size = (await fsp.stat(temporary)).size;
+    const hash = await hashFile(temporary);
+    const current = fileById(file.id);
+    if (!current || current.storageName !== storageName) return false;
+    fs.renameSync(temporary, sourcePath);
+    Object.assign(current, { size, hash, tagsWritten: true });
+    return true;
   } catch {
-    await fsp.rm(temporary, { force: true }).catch(() => {});
     return false;
+  } finally {
+    await fsp.rm(temporary, { force: true }).catch(() => {});
   }
-  current.size = (await fsp.stat(sourcePath)).size;
-  current.hash = await hashFile(sourcePath);
-  current.tagsWritten = true;
-  return true;
 }
 
 /* Energy of tracks that have BPM and key but no current energy (analysed before 4.32, from their tags, or
@@ -4045,11 +4070,17 @@ function sessionId(folderId, name, size, sha256) {
 app.get('/api/folders/:id/manifest', (req, res) => {
   const folder = folderById(req.params.id);
   if (!folder) return res.status(404).json({ error: '믹셋을 찾을 수 없습니다.' });
+  const files = sortedFolderFiles(folder);
+  const rekordboxRevision = crypto.createHash('sha256').update(JSON.stringify([
+    folder.name, files.map(file => [file.id, file.hash, rekordboxTrack(file), file.hotCues || []])
+  ])).digest('hex');
   res.json({
     folder: { id: folder.id, name: folder.name },
-    files: sortedFolderFiles(folder).map(file => ({
+    rekordboxRevision,
+    files: files.map(file => ({
       id: file.id, name: file.name, size: file.size, sha256: file.hash || '', duration: Number(file.duration) || 0,
-      title: file.title || '', artist: file.artist || '', uploadSignature: file.uploadSignature || '', uploadSha256: file.uploadSha256 || '',
+      title: file.title || '', artist: file.artist || '', tags: trackTags(file), coverUrl: trackCoverUrl(file),
+      uploadSignature: file.uploadSignature || '', uploadSha256: file.uploadSha256 || '',
       serato: /\.mp3$/i.test(file.name) ? seratoRevisions(file) : undefined,
       analyzing: analysisRunningIds.has(file.id) || analysisQueue.includes(file.id), createdAt: file.createdAt
     }))
@@ -4145,13 +4176,7 @@ setInterval(() => {
 app.get('/api/folders/:id/rekordbox-fragment', (req, res) => {
   const folder = folderById(req.params.id);
   if (!folder) return res.status(404).json({ error: '믹셋을 찾을 수 없습니다.' });
-  const tracks = sortedFolderFiles(folder).map(file => {
-    const data = exportTrackData(file);
-    return {
-      title: file.title || file.name, artist: file.artist && file.artist !== ANONYMOUS_ARTIST ? file.artist : '', ext: path.extname(file.name).toLowerCase(),
-      size: file.size, duration: Number(file.duration) || 0, key: file.analysis?.key ? shortKeyName(file.analysis.key) : '', cues: data.cues, name: file.name, stars: data.stars
-    };
-  });
+  const tracks = sortedFolderFiles(folder).map(file => ({ ...rekordboxTrack(file), cues: exportTrackData(file).cues }));
   res.type('text/plain; charset=utf-8').send(rekordboxFragment(tracks, folder.name));
 });
 
@@ -4314,6 +4339,7 @@ app.get('/api/files/:id/download', (req, res) => {
 app.get('/api/files/:id/cover', (req, res) => {
   const file = fileById(req.params.id);
   if (!file?.coverStorageName) return res.status(404).end();
+  if (req.query.v && req.query.v !== coverVersion(file) && req.query.v !== file.coverUpdatedAt) return res.status(404).end();
   const coverPath = path.join(COVERS_DIR, file.coverStorageName);
   if (!fs.existsSync(coverPath)) return res.status(404).end();
   const ext = path.extname(coverPath).toLowerCase();
@@ -4410,11 +4436,12 @@ app.post('/api/files/:id/cover', (req, res) => {
         await fsp.rm(squared, { force: true });
         return res.status(507).json({ error: '저장 공간이 부족합니다.' });
       }
-      if (file.coverStorageName) await fsp.rm(path.join(COVERS_DIR, file.coverStorageName), { force: true }).catch(() => {});
       const coverStorageName = `${file.id}-${uid().slice(0, 8)}.jpg`;
       await moveFile(squared, path.join(COVERS_DIR, coverStorageName));
+      const previousCover = file.coverStorageName;
       Object.assign(file, { coverStorageName, coverSize: size, coverSquare: true, coverUpdatedAt: nowIso() });
       delete file.coverRemoved;
+      if (previousCover) await fsp.rm(path.join(COVERS_DIR, previousCover), { force: true }).catch(() => {});
       await persistState();
       await writeAudioTags(file).catch(() => false);
       await persistState();
@@ -4432,11 +4459,12 @@ app.delete('/api/files/:id/cover', async (req, res, next) => {
     const file = fileById(req.params.id);
     if (!file) return res.status(404).json({ error: '파일을 찾을 수 없습니다.' });
     if (!requireFolderEdit(req, res, folderById(file.folderId))) return;
-    if (file.coverStorageName) await fsp.rm(path.join(COVERS_DIR, file.coverStorageName), { force: true }).catch(() => {});
+    const previousCover = file.coverStorageName;
     file.coverStorageName = '';
     file.coverSize = 0;
     file.coverRemoved = true;
     file.coverUpdatedAt = nowIso();
+    if (previousCover) await fsp.rm(path.join(COVERS_DIR, previousCover), { force: true }).catch(() => {});
     await persistState();
     await writeAudioTags(file).catch(() => false);
     await persistState();
@@ -4837,6 +4865,14 @@ function energyStars(file) {
   const energy = fileEnergy(file);
   return exportSettings().energyRating && energy >= 1 ? Math.max(1, Math.min(5, Math.ceil(energy / 2))) : 0;
 }
+function rekordboxTrack(file) {
+  return {
+    name: file.name, ext: path.extname(file.name).toLowerCase(), title: file.title || file.name,
+    artist: file.artist && file.artist !== ANONYMOUS_ARTIST ? file.artist : '', ...trackTags(file),
+    size: file.size, duration: Number(file.duration) || 0, bpm: exportGridSource(file).bpm,
+    key: file.analysis?.key ? shortKeyName(file.analysis.key) : '', stars: energyStars(file)
+  };
+}
 function exportGridSource(file) {
   const precise = file.gridAnalysis?.version === GRID_MODEL_VERSION || file.gridAnalysis?.manual ? file.gridAnalysis : null;
   const bpm = Number(precise?.bpm || file.beatGrid?.bpm || file.analysis?.bpm) || 0;
@@ -4910,8 +4946,8 @@ async function buildDjExport(archive, files, { target, folderName, playlistName,
   const script = name => fs.readFileSync(path.join(ROOT, 'dj-scripts', name), 'utf8');
   const manifest = { app: 'mixet', version: APP_VERSION, playlist: playlistName, folder: folderName, tracks: tracks.map(track => ({ name: track.title, file: track.name })) };
   const xmlTracks = tracks.map(track => ({
-    title: track.title, artist: track.artist, ext: path.extname(track.name).toLowerCase(), size: track.file.size, duration: track.duration,
-    key: track.file.analysis?.key ? shortKeyName(track.file.analysis.key) : '', cues: track.data.cues, name: track.name, stars: track.data.stars
+    ...rekordboxTrack(track.file), name: track.name, title: track.title, artist: track.artist,
+    duration: track.duration, cues: track.data.cues
   }));
   for (const track of tracks) archive.file(path.join(FILES_DIR, track.file.storageName), { name: at(track.name) });
   archive.append(WINDOWS_LAUNCHER, { name: at('mixet 적용 (Windows).bat') });
