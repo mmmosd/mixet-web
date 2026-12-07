@@ -63,7 +63,7 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.37.0';
+const APP_VERSION = '4.38.0';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
 // Analyses run side by side in worker threads: by default a quarter of the cores, at most 3, plus one
@@ -100,6 +100,7 @@ const activeProcesses = new Map();
 // Download jobs running now: one per track, plus one per link while its track list is being read.
 const runningJobs = new Set();
 const sessions = new Map();
+const syncSubscribers = new Set();
 const loginAttempts = new Map();
 const analysisQueue = [];
 let APP_PASSWORD = process.env.APP_PASSWORD || process.env.PASSWORD || '';
@@ -368,6 +369,7 @@ function persistState() {
     const temporary = `${STATE_PATH}.${process.pid}.${uid()}.tmp`;
     await fsp.writeFile(temporary, snapshot, { mode: 0o600 });
     await fsp.rename(temporary, STATE_PATH);
+    for (const subscriber of syncSubscribers) subscriber();
   });
   saveWaiting = next;
   saveChain = next;
@@ -2045,6 +2047,39 @@ app.get(['/', '/index.html'], (_req, res) => {
 });
 app.use(express.static(path.join(ROOT, 'public'), { index: false, maxAge: process.env.NODE_ENV === 'production' ? '7d' : 0 }));
 app.get('/healthz', (_req, res) => res.json({ ok: true, activeDownloads: activeCount(), maxActiveDownloads: MAX_ACTIVE_DOWNLOADS }));
+
+// Desktop clients reconnect after a short stream. Events carry only an invalidation, and the
+// authenticated manifest remains the source of truth after dropped connections or a restart.
+app.get('/api/sync/events', (req, res) => {
+  if (req.method === 'HEAD') return res.status(200).end();
+  if (syncSubscribers.size >= 32) return res.sendStatus(503);
+  const token = parseCookies(req.headers.cookie).mixet_session;
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'private, no-cache, no-transform', 'X-Accel-Buffering': 'no' });
+  res.flushHeaders();
+  let changeTimer;
+  function write(frame) {
+    const session = sessions.get(token);
+    if (!session || session.expiresAt <= Date.now() || res.writableEnded) return res.end();
+    if (!res.write(frame)) res.destroy();
+  }
+  function changed() {
+    if (changeTimer) return;
+    changeTimer = setTimeout(() => {
+      changeTimer = null;
+      write('event: sync\ndata: changed\n\n');
+    }, 400);
+  }
+  syncSubscribers.add(changed);
+  const heartbeat = setInterval(() => write(': keepalive\n\n'), 15000);
+  const end = setTimeout(() => res.end(), 60000);
+  res.once('close', () => {
+    syncSubscribers.delete(changed);
+    clearTimeout(changeTimer);
+    clearTimeout(end);
+    clearInterval(heartbeat);
+  });
+  write('event: sync\ndata: ready\n\n');
+});
 
 app.get('/api/session', (req, res) => {
   const token = parseCookies(req.headers.cookie).mixet_session;

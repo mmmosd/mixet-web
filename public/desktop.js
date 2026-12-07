@@ -12,6 +12,7 @@
 const desktop = {
   bridge: window.mixetDesktop || null,
   info: null,
+  sync: null,
   items: [],
   // Per local mixset name: { status: 'queued' | 'uploading' | 'failed', error, done, total, bytes, totalBytes, rate }
   jobs: new Map(),
@@ -47,6 +48,7 @@ function showLocal() { return navigate('#/', { replace: true }); }
 async function refreshLocal() {
   if (!desktop.bridge) return;
   desktop.info = await desktop.bridge.info();
+  desktop.sync = desktop.info.syncStatus || null;
   // The app (0.3.0+) already knows the connection failed before this page loaded.
   if (desktop.info.online === false && !desktop.offlineShown) {
     desktop.offlineShown = true;
@@ -80,6 +82,9 @@ function syncState(folder, item) {
   if (job?.status === 'failed') return { key: 'failed', label: '업로드 실패', short: '업로드 실패', tone: 'bad', detail: job.error || '' };
   if (item && !folder) return { key: 'local', label: '업로드 안 됨', short: '업로드 안 됨', tone: 'warn', detail: '이 PC에만 있는 믹셋' };
   if (!item) return { key: 'remote', label: 'PC에 없음', short: 'PC에 없음', tone: 'muted', detail: '받으면 이 PC에서도 쓸 수 있습니다' };
+  const live = desktop.sync?.folders?.[folder.id];
+  if (live?.kind === 'conflict') return { key: 'conflict', label: `동기화 충돌 ${live.count}곡`, short: '충돌 확인', tone: 'warn' };
+  if (live?.kind === 'error') return { key: 'sync-error', label: '동기화 재시도 예정', short: '동기화 재시도', tone: 'bad', detail: live.message };
   const missingUp = Math.max(0, item.count - item.uploaded);
   const missingDown = Math.max(0, (folder.fileCount || 0) - item.uploaded);
   if (missingUp) return { key: 'pending', label: `업로드 안 된 곡 ${missingUp}`, short: `업로드 안 된 곡 ${missingUp}`, tone: 'warn', missingDown };
@@ -102,7 +107,7 @@ function syncActions(folder, item, info) {
   const name = item ? escapeHtml(item.name) : '';
   const buttons = [];
   if (['local', 'pending', 'failed'].includes(info.key)) buttons.push(`<button class="btn btn-small btn-primary" data-action="desktop" data-desktop="upload-one" data-name="${name}">${info.key === 'failed' ? '다시 시도' : '업로드'}</button>`);
-  if (info.key === 'remote' || info.key === 'behind' || (info.key === 'pending' && info.missingDown)) buttons.push(`<button class="btn btn-small btn-secondary" data-action="desktop" data-desktop="pull-one" data-id="${id}">받기</button>`);
+  if (['remote', 'behind', 'conflict', 'sync-error'].includes(info.key) || (info.key === 'pending' && info.missingDown)) buttons.push(`<button class="btn btn-small btn-secondary" data-action="desktop" data-desktop="pull-one" data-id="${id}">${info.key === 'conflict' ? '충돌 확인' : '받기'}</button>`);
   const progress = info.key === 'uploading' ? `<span class="row-progress" title="${escapeHtml(info.detail || '')}"><span data-p="${info.percent}"></span></span>` : '';
   return `<div class="card-sync">${progress}${buttons.join('')}
     <button class="icon-btn card-sync-more" data-action="desktop" data-desktop="card-menu" data-id="${id}" data-name="${name}" title="PC 동기화 메뉴" aria-label="PC 동기화 메뉴">${ICONS.more}</button></div>`;
@@ -152,9 +157,15 @@ function renderLocalHead() {
   const folders = state.cloud?.folders || [];
   const waiting = desktop.items.filter(item => ['local', 'pending', 'failed'].includes(syncState(folders.find(folder => folder.id === item.folderId) || null, item).key));
   const remote = folders.filter(folder => !localItemOf(folder.id)).length;
-  const parts = [waiting.length ? `업로드할 믹셋 ${waiting.length}개` : '', remote ? `PC에 없는 믹셋 ${remote}개` : ''].filter(Boolean);
+  const parts = [syncStatusText(), waiting.length ? `업로드할 믹셋 ${waiting.length}개` : '', remote ? `PC에 없는 믹셋 ${remote}개` : ''].filter(Boolean);
   bar.hidden = !parts.length;
-  bar.innerHTML = parts.length ? `<span>${parts.join(' · ')}</span>${waiting.length ? `<button class="btn btn-primary btn-small" data-desktop="upload-waiting">모두 업로드</button>` : ''}` : '';
+  bar.innerHTML = parts.length ? `<span>${escapeHtml(parts.join(' · '))}</span>${waiting.length ? `<button class="btn btn-primary btn-small" data-desktop="upload-waiting">모두 업로드</button>` : ''}` : '';
+}
+function syncStatusText() {
+  if (!desktop.bridge?.setAutoSync || !desktop.info?.autoSync) return '';
+  if (desktop.sync?.error) return `동기화 대기 · ${desktop.sync.error}`;
+  if (desktop.sync?.running) return '실시간 동기화 중';
+  return desktop.sync?.active ? '연결된 믹셋 실시간 동기화 켜짐' : '';
 }
 
 /* ---------- Transfers ---------- */
@@ -173,7 +184,11 @@ function renderTransfer() {
 function onDesktopEvent(event) {
   if (event.type === 'library-changed') {
     clearTimeout(desktop.scanTimer);
-    desktop.scanTimer = setTimeout(() => { void refreshLocal(); }, 300);
+    desktop.scanTimer = setTimeout(() => { void refreshLocal(); void pollRefresh(); }, 300);
+  } else if (event.type === 'live-sync') {
+    desktop.sync = event;
+    renderAutoSyncSetting();
+    touchLocal();
   } else if (event.type === 'progress') {
     if (event.finished) return;
     desktop.transfer = event;
@@ -335,7 +350,7 @@ async function downloadWithConflicts(folderId, options) {
   try {
     let result = await desktop.bridge.download(folderId, options);
     if (result.conflicts?.length) {
-      const resolutions = await askConflicts(result.folder?.name || '', result.conflicts);
+      const resolutions = await askConflicts(localItemOf(folderId)?.name || '', result.conflicts);
       if (!resolutions) return null;
       result = await desktop.bridge.download(folderId, { ...options, resolutions });
     }
@@ -441,7 +456,16 @@ async function renderAppSettings() {
   if (!desktop.bridge) return renderWebApp();
   $('#appSection').hidden = false;
   desktop.info = await desktop.bridge.info();
+  desktop.sync = desktop.info.syncStatus || null;
+  renderAutoSyncSetting();
   $('#appVersion').textContent = `현재 버전 ${desktop.info.version}${desktop.info.packaged ? '' : ' (개발 빌드 · 업데이트 확인 안 함)'} · ${desktop.info.platform === 'darwin' ? 'macOS' : desktop.info.platform === 'win32' ? 'Windows' : desktop.info.platform} ${desktop.info.arch}`;
+}
+function renderAutoSyncSetting() {
+  const setting = $('#autoSyncSetting');
+  if (!setting || !desktop.bridge) return;
+  setting.hidden = !desktop.bridge.setAutoSync;
+  $('#autoSyncEnabled').checked = Boolean(desktop.info?.autoSync);
+  $('#autoSyncStatus').textContent = syncStatusText() || (desktop.info?.autoSync ? '서버 로그인과 PC 저장 경로가 필요합니다.' : '수동으로 업로드하거나 받을 수 있습니다.');
 }
 async function checkAppUpdate() {
   $('#appUpdateStatus').textContent = '확인하는 중…';
@@ -587,7 +611,13 @@ document.addEventListener('click', async event => {
   }
 });
 document.addEventListener('change', event => {
-  if (event.target.id === 'pcFormatSelect') {
+  if (event.target.id === 'autoSyncEnabled') {
+    const enabled = event.target.checked;
+    event.target.disabled = true;
+    void desktop.bridge.setAutoSync(enabled).then(value => { desktop.info.autoSync = value; touchLocal(); })
+      .catch(error => toast(desktopError(error), 'error'))
+      .finally(() => { event.target.disabled = false; renderAutoSyncSetting(); });
+  } else if (event.target.id === 'pcFormatSelect') {
     void changePcFormat(event.target);
   } else if (event.target.id === 'importAll') {
     $$('#importList input').forEach(input => { input.checked = event.target.checked; });
