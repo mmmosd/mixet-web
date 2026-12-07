@@ -1,11 +1,11 @@
-# mixet 4.38.0 업데이트 (Ubuntu 사용자별 systemd)
+# mixet 4.39.0 업데이트 (Ubuntu 사용자별 systemd)
 
-이번 업데이트는 데스크톱 0.4.0에 서버 변경 알림을 보내 실시간 동기화를 지원합니다. 자동 배포는 [운영 가이드](ops/README.md)를 참고하세요. ZIP으로 직접 업데이트하는 경우 기존 `data/`, `.env`, 사용자별 systemd 서비스와 NVM·FFmpeg·yt-dlp 설치를 사용합니다.
+이번 업데이트는 데스크톱 사이드바에 PC 믹셋과 곡을 탐색하는 `내 PC` 화면을 추가합니다. 자동 배포는 [운영 가이드](ops/README.md)를 참고하세요. ZIP으로 직접 업데이트하는 경우 기존 `data/`, `.env`, 사용자별 systemd 서비스와 NVM·FFmpeg·yt-dlp 설치를 사용합니다.
 
 ## 1. Windows PowerShell에서 ZIP 전송
 
 ```powershell
-scp .\audio-cloud-v4.38.0.zip 사용자@서버주소:~/
+scp .\audio-cloud-v4.39.0.zip 사용자@서버주소:~/
 ```
 
 ## 2. Ubuntu에서 데이터와 앱 백업
@@ -27,7 +27,7 @@ echo "백업 위치: $BACKUP"
 
 ```bash
 cd "$HOME"
-unzip -o audio-cloud-v4.38.0.zip -d "$HOME"
+unzip -o audio-cloud-v4.39.0.zip -d "$HOME"
 cd "$HOME/audio-cloud"
 # npm ci --omit=dev  # package-lock.json의 의존성이 바뀐 경우 실행
 npm run check

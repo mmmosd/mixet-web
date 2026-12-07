@@ -226,6 +226,11 @@ async function checkSession() {
     showAuthenticated();
     // Opened on a mixset's address: load that mixset straight away, without showing Home first.
     const route = parseRoute();
+    if (route.view === 'local') {
+      await applyRoute();
+      void pollRefresh();
+      return;
+    }
     if (route.view === 'folder') {
       state.view = 'folder';
       state.activeFolderId = route.id;
@@ -271,12 +276,17 @@ function renderIfChanged(key, signature, render) {
 }
 
 function renderApp() {
-  if (!state.cloud) return;
-  renderSidebar();
-  const view = ['search', 'discover', 'discoverList', 'artist', 'trash'].includes(state.view) ? state.view : state.activeFolderId && state.folderData ? 'folder' : 'home';
+  if (!state.cloud && state.view !== 'local') return;
+  if (state.cloud) renderSidebar();
+  const view = ['search', 'discover', 'discoverList', 'artist', 'trash', 'local'].includes(state.view) ? state.view : state.activeFolderId && state.folderData ? 'folder' : 'home';
+  const localNav = $('#navLocal');
+  localNav.classList.toggle('active', view === 'local');
+  if (view === 'local') localNav.setAttribute('aria-current', 'page');
+  else localNav.removeAttribute('aria-current');
   $('#artistView').hidden = view !== 'artist';
   $('#trashView').hidden = view !== 'trash';
   $('#dashboardView').hidden = view !== 'home';
+  $('#localView').hidden = view !== 'local';
   $('#folderView').hidden = view !== 'folder';
   $('#searchView').hidden = view !== 'search';
   $('#discoverView').hidden = view !== 'discover' && view !== 'discoverList';
@@ -284,6 +294,7 @@ function renderApp() {
   $('#discoverList').hidden = view !== 'discoverList';
   if (view === 'folder') renderFolder();
   else if (view === 'home') renderDashboard();
+  else if (view === 'local') renderLocalLibrary();
 }
 
 function renderSidebar() {
@@ -637,6 +648,7 @@ function updatePlayingState() {
   const playAll = $('[data-action="play-all"]');
   playAll.innerHTML = folderPlaying ? ICONS.pause.replace('viewBox="0 0 16 16"', 'viewBox="-4 -4 24 24"') : ICONS.playBig;
   playAll.title = folderPlaying ? '일시정지' : '재생';
+  if (state.view === 'local') updatePcPlaying();
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = state.playingFileId ? (playing ? 'playing' : 'paused') : 'none';
 }
 
@@ -1052,8 +1064,11 @@ function parseRoute() {
   }
   if (parts[0] === 'artist') return { view: 'artist', url: new URLSearchParams(queryPart).get('url') || '' };
   if (parts[0] === 'trash') return { view: 'trash' };
-  // The PC library used to be its own page (4.31); it is part of the mixset page now.
-  if (parts[0] === 'local') return { view: 'home' };
+  if (parts[0] === 'local' && window.mixetDesktop) {
+    let name = '';
+    try { name = decodeURIComponent(parts[1] || ''); } catch { /* open the library for a malformed address */ }
+    return { view: 'local', name };
+  }
   if (parts[0] === 'discover' && parts[1] === 'list') return { view: 'discoverList', url: new URLSearchParams(queryPart).get('url') || '' };
   if (parts[0] === 'discover') return { view: 'discover', genre: decodeURIComponent(parts[1] || '') };
   return { view: 'home' };
@@ -1069,6 +1084,7 @@ async function applyRoute() {
   closeOpenDialogs();
   const route = parseRoute();
   if (route.view === 'folder') return showFolder(route.id);
+  if (route.view === 'local') return showLocal(route.name);
   if (route.view === 'search') return showSearchPage(route.query, route.type);
   if (route.view === 'artist') return showArtist(route.url);
   if (route.view === 'trash') return showTrash();
@@ -3219,7 +3235,7 @@ document.addEventListener('keydown', event => {
 });
 
 syncSortControls();
-checkSession();
+document.addEventListener('DOMContentLoaded', () => { void checkSession(); }, { once: true });
 
 /* ---------- Editing workspace ----------
    The transition editor and the track editor open docked in the main area (not as dialogs), with the

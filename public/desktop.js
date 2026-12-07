@@ -22,7 +22,7 @@ const desktop = {
   addSources: [],
   conflict: null,
   scanTimer: null,
-  localTracks: [],
+  pc: { name: '', files: [], visible: [], loading: false, error: '', request: 0, scan: 0, ready: false },
   // The import dialog used as one mixset's settings (format and analysis it is kept in).
   settingsFor: null,
   version: 0
@@ -43,33 +43,141 @@ function desktopRate(bytesPerSecond) {
 }
 
 /* ---------- The PC library on the mixset page ---------- */
-// The old #/local page now opens the mixset page.
-function showLocal() { return navigate('#/', { replace: true }); }
+function pcHash(name) { return name ? `#/local/${encodeURIComponent(name)}` : '#/local'; }
+async function showLocal(name) {
+  const changed = state.view !== 'local' || desktop.pc.name !== name;
+  state.view = 'local';
+  state.activeFolderId = null;
+  state.folderData = null;
+  if (changed) {
+    Object.assign(desktop.pc, { name, files: [], error: '', loading: Boolean(name) });
+    $('#pcTrackSearch').value = '';
+  }
+  renderApp();
+  if (changed) $('#mainContent').scrollTo({ top: 0 });
+  if (name) {
+    await loadPcTracks();
+    if (changed && state.view === 'local' && desktop.pc.name === name && desktop.pc.files.length) $('#pcTrackTitle').focus({ preventScroll: true });
+  }
+}
 async function refreshLocal() {
   if (!desktop.bridge) return;
-  desktop.info = await desktop.bridge.info();
-  desktop.sync = desktop.info.syncStatus || null;
-  // The app (0.3.0+) already knows the connection failed before this page loaded.
-  if (desktop.info.online === false && !desktop.offlineShown) {
-    desktop.offlineShown = true;
-    onDesktopEvent({ type: 'connection', online: false });
-  }
+  const scan = ++desktop.pc.scan;
   try {
+    const info = await desktop.bridge.info();
     // System folders and folders without music are not mixsets (older apps listed them too).
-    desktop.items = (desktop.info.libraryPath ? await desktop.bridge.scanLibrary() : [])
+    const items = (info.libraryPath ? await desktop.bridge.scanLibrary() : [])
       .filter(item => item.folderId || (item.count > 0 && !SYSTEM_FOLDER.test(item.name)));
+    if (scan !== desktop.pc.scan) return;
+    desktop.info = info;
+    desktop.sync = info.syncStatus || null;
+    desktop.items = items;
+    if (info.localOnly) document.documentElement.classList.add('is-offline');
+    else if (info.online === false && !desktop.offlineShown) onDesktopEvent({ type: 'connection', online: false });
   } catch (error) {
-    desktop.items = [];
+    if (scan !== desktop.pc.scan) return;
     toast(desktopError(error), 'error');
   }
+  desktop.pc.ready = true;
   touchLocal();
+  if (state.view === 'local' && desktop.pc.name) void loadPcTracks();
 }
 // Something about the PC library changed: the mixset page and the sidebar draw again.
 function touchLocal() {
   desktop.version += 1;
-  if (state.cloud) renderApp();
+  if (state.cloud || state.view === 'local') renderApp();
 }
 const localItemOf = folderId => desktop.items.find(item => item.folderId === folderId) || null;
+
+async function loadPcTracks() {
+  const pc = desktop.pc;
+  const { name } = pc;
+  if (!name) return;
+  const request = ++pc.request;
+  try {
+    const response = await fetch(`/api/local/mixsets/${encodeURIComponent(name)}/tracks`);
+    if (!response.ok) throw new Error(response.status === 404 ? 'PC에서 이 믹셋을 찾을 수 없습니다.' : 'PC 음원 목록을 읽지 못했습니다.');
+    const { files } = await response.json();
+    if (request !== pc.request || name !== pc.name || state.view !== 'local') return;
+    Object.assign(pc, { files, loading: false, error: '' });
+  } catch (error) {
+    if (request !== pc.request || name !== pc.name || state.view !== 'local') return;
+    Object.assign(pc, { files: [], loading: false, error: error.message });
+  }
+  renderLocalLibrary();
+}
+
+function pcSearchMatches(query, ...values) {
+  return query.normalize('NFC').trim().toLowerCase().split(/\s+/).every(term =>
+    values.some(value => String(value || '').normalize('NFC').toLowerCase().includes(term)));
+}
+
+function renderLocalLibrary() {
+  const pc = desktop.pc;
+  const root = desktop.info?.libraryPath || '';
+  const mixsets = desktop.items;
+  const visible = mixsets.filter(item => pcSearchMatches($('#pcMixsetSearch').value, item.name))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+  const cloud = new Map((state.cloud?.folders || []).map(folder => [folder.id, folder]));
+  const rows = visible.map(item => {
+    const folder = cloud.get(item.folderId);
+    const sync = folder ? syncState(folder, item) : null;
+    return { name: item.name, count: item.count, status: sync?.key === 'synced' ? '동기화됨' : sync?.label || (item.folderId ? '서버 연동' : '이 PC에만 있음') };
+  });
+  const summary = $('#pcLibrarySummary');
+  summary.textContent = root ? `${mixsets.length}개 믹셋 · ${mixsets.reduce((sum, item) => sum + item.count, 0)}곡` : '';
+  summary.title = root;
+  $('#pcChooseLibrary').textContent = root ? '저장 경로 변경' : '저장 경로 지정';
+  $('#pcChooseLibrary').hidden = !pc.ready;
+  $('#pcAddMixset').hidden = !root;
+  $('#pcMixsetSearch').hidden = !mixsets.length;
+  $('#pcLibraryLayout').classList.toggle('has-selection', Boolean(pc.name));
+  const empty = !pc.ready ? 'PC 믹셋을 불러오는 중…' : !root ? '음원이 있는 폴더를 저장 경로로 지정하세요.' :
+    mixsets.length ? '검색에 맞는 믹셋이 없습니다.' : '저장 경로에 음원이 담긴 믹셋 폴더가 없습니다.';
+  renderIfChanged('pcMixsets', JSON.stringify([rows, pc.name, empty]), () => {
+    $('#pcMixsetList').innerHTML = rows.length ? rows.map(item => `
+      <a class="pc-mixset-link" href="${pcHash(item.name)}"${pc.name === item.name ? ' aria-current="page"' : ''} title="${escapeHtml(item.name)}">
+        <span class="thumb">${ICONS.note}</span><span class="pc-item-text"><strong>${escapeHtml(item.name)}</strong><small>${item.count}곡 · ${escapeHtml(item.status)}</small></span>
+      </a>`).join('') : `<p class="pc-empty muted">${empty}</p>`;
+  });
+  const hint = $('#pcTrackHint');
+  hint.textContent = pc.name ? pc.error || (pc.loading ? '곡을 불러오는 중…' : '') : '믹셋을 선택하면 이 PC에 있는 곡을 볼 수 있습니다.';
+  hint.hidden = !hint.textContent;
+  $('#pcTrackPanel').hidden = !pc.name || pc.loading || Boolean(pc.error);
+  $('#pcTrackTitle').textContent = pc.name;
+  $('#pcOpenFolder').dataset.name = pc.name;
+  const query = $('#pcTrackSearch').value.trim();
+  if (pc.renderedFiles === pc.files && pc.renderedQuery === query) return;
+  pc.renderedFiles = pc.files;
+  pc.renderedQuery = query;
+  pc.visible = pc.files.filter(file => pcSearchMatches(query, file.title, file.relative));
+  $('#pcTrackCount').textContent = query ? `${pc.visible.length} / ${pc.files.length}곡` : `${pc.files.length}곡`;
+  $('#pcPlayTracks').textContent = query ? '검색 결과 재생' : '모두 재생';
+  $('#pcPlayTracks').disabled = !pc.visible.length;
+  $('#pcTracksEmpty').hidden = Boolean(pc.visible.length);
+  $('#pcTracksEmpty').textContent = query ? '검색에 맞는 곡이 없습니다.' : '재생할 음원이 없습니다.';
+  $('#pcTracks').innerHTML = pc.visible.map((file, index) => {
+    const folder = file.relative.slice(0, Math.max(0, file.relative.lastIndexOf('/')));
+    const format = file.name.split('.').at(-1).toUpperCase();
+    return `<button class="pc-track-row" type="button" data-desktop="play-local-track" data-index="${index}" data-pc-file="${escapeHtml(file.id)}" title="${escapeHtml(file.relative)}">
+      <span class="pc-track-play">${ICONS.play}</span><span class="pc-item-text"><strong>${escapeHtml(file.title)}</strong>${folder ? `<small>${escapeHtml(folder)}</small>` : ''}</span>
+      <span class="pc-track-format muted small">${escapeHtml(format)}</span>
+    </button>`;
+  }).join('');
+  updatePcPlaying();
+}
+
+function updatePcPlaying() {
+  for (const row of $$('#pcTracks [data-pc-file]')) {
+    const current = row.dataset.pcFile === state.playingFileId;
+    const playing = current && !audio.paused;
+    row.classList.toggle('current', current);
+    if (row.classList.contains('playing') !== playing) {
+      row.classList.toggle('playing', playing);
+      $('.pc-track-play', row).innerHTML = playing ? ICONS.pause : ICONS.play;
+    }
+  }
+}
 // Where a mixset stands between this PC and the server. folder: the server mixset (or null); item: the
 // PC mixset (or null).
 function syncState(folder, item) {
@@ -427,6 +535,7 @@ function openCardMenu(anchor, folderId, name) {
   if (folder) rows.push(`<button data-desktop="card-settings" data-id="${escapeHtml(folder.id)}">PC 형식 설정…<small class="muted"> ${escapeHtml(options ? `${FORMAT_LABEL[options.format]}${options.format !== 'basic' ? ` · ${options.analysis === 'grid' ? '핫 큐+그리드' : '핫 큐만'}` : ''}` : '기본')}</small></button>`);
   if (folder) rows.push(`<button data-desktop="pull-one" data-id="${escapeHtml(folder.id)}">${item ? '서버에서 다시 받기' : 'PC로 받기'}</button>`);
   if (item) rows.push(`<button data-desktop="upload-one" data-name="${escapeHtml(item.name)}">서버로 업로드</button>`);
+  if (item && desktop.info?.localPlayback) rows.push(`<button data-desktop="open-local-mixset" data-name="${escapeHtml(item.name)}">내 PC에서 보기</button>`);
   if (item) rows.push(`<button data-desktop="open-folder" data-name="${escapeHtml(item.name)}">PC 폴더 열기</button>`);
   if (item) rows.push(`<button class="danger" data-desktop="remove-local" data-name="${escapeHtml(item.name)}">PC에서만 삭제</button>`);
   openFloatingMenu(anchor, rows.join(''));
@@ -532,19 +641,8 @@ async function renderWebApp() {
 }
 
 /* ---------- Wiring ---------- */
-async function openLocalMixset(name) {
-  try {
-    const { files } = await api(`/api/local/mixsets/${encodeURIComponent(name)}/tracks`);
-    desktop.localTracks = files;
-    $('#localMixsetTitle').textContent = name;
-    $('#localMixsetList').innerHTML = files.map((file, index) =>
-      `<button class="btn btn-secondary" type="button" data-desktop="play-local-track" data-index="${index}" title="${escapeHtml(file.relative)}">${escapeHtml(file.title)}</button>`).join('');
-    $('#localMixsetEmpty').hidden = Boolean(files.length);
-    $('#localMixsetPlay').disabled = !files.length;
-    $('#localMixsetFolder').dataset.name = name;
-    openModal($('#localMixsetModal'));
-  } catch (error) { toast(error.message, 'error'); }
-}
+$('#pcMixsetSearch').addEventListener('input', renderLocalLibrary);
+$('#pcTrackSearch').addEventListener('input', renderLocalLibrary);
 document.addEventListener('click', async event => {
   if (event.target.closest('[data-action="open-settings"]')) void renderAppSettings();
   const button = event.target.closest('[data-desktop]');
@@ -559,11 +657,11 @@ document.addEventListener('click', async event => {
     }
     case 'open-root': return desktop.bridge.openLibrary('');
     case 'open-folder': return desktop.bridge.openLibrary(name);
-    case 'open-local-mixset': return openLocalMixset(name);
+    case 'open-local-mixset': return navigate(pcHash(name));
     case 'play-local-track': {
-      closeModal($('#localMixsetModal'));
       const index = Number(button.dataset.index);
-      return Number.isInteger(index) ? startContext(desktop.localTracks, index) : playList(desktop.localTracks);
+      if (desktop.pc.visible[index]?.id === state.playingFileId && audio.src) return togglePlayback();
+      return Number.isInteger(index) ? startContext(desktop.pc.visible, index) : playList(desktop.pc.visible);
     }
     case 'card-menu': return openCardMenu(button, button.dataset.id, name);
     case 'card-settings': {
@@ -645,7 +743,6 @@ document.addEventListener('keydown', event => {
   if (!$('#conflictModal').hidden) finishConflicts(null);
   closeModal($('#importModal'));
   closeModal($('#localAddModal'));
-  closeModal($('#localMixsetModal'));
 });
 
 if (desktop.bridge) {
@@ -654,19 +751,20 @@ if (desktop.bridge) {
   void refreshLocal();
   // Drops onto the mixset page (or the add dialog) become a new PC mixset; inside an open mixset the
   // page's own drop handler (upload into that mixset) stays.
-  const dropTarget = () => (state.view === 'home' && !state.activeFolderId) || !$('#localAddModal').hidden;
+  const dropTarget = () => ((state.view === 'home' || state.view === 'local') && !state.activeFolderId) || !$('#localAddModal').hidden;
+  const dropArea = () => state.view === 'local' ? $('#localView') : $('#localDrop');
   window.addEventListener('dragover', event => {
     if (!dropTarget(event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    $('#localDrop').classList.add('active');
+    dropArea().classList.add('active');
   }, true);
-  window.addEventListener('dragleave', event => { if (!event.relatedTarget) $('#localDrop').classList.remove('active'); }, true);
+  window.addEventListener('dragleave', event => { if (!event.relatedTarget) dropArea().classList.remove('active'); }, true);
   window.addEventListener('drop', event => {
     if (!dropTarget(event)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    $('#localDrop').classList.remove('active');
+    dropArea().classList.remove('active');
     const paths = desktop.bridge.pathsOf(event.dataTransfer.files);
     if (!paths.length) return;
     if ($('#localAddModal').hidden) openAdd(paths); else addSources(paths);
