@@ -246,14 +246,14 @@ async function refreshAll() {
   if (!state.authenticated) return;
   const id = state.activeFolderId;
   const folderRequest = id && api(`/api/folders/${encodeURIComponent(id)}`).then(data => ({ data }), error => ({ error }));
-  const cloud = await api('/api/cloud');
+  const cloud = await api(desktop.info?.trackInventory ? '/api/cloud?desktopSync=1' : '/api/cloud');
   state.cloud = cloud;
   if (id && state.activeFolderId === id) {
-    if (!cloud.folders.some(folder => folder.id === id)) {
+    if (!cloud.folders.some(folder => folder.id === id) && !desktop.offlineShown && !cloud.offline) {
+      const local = localItemOf(id);
       state.activeFolderId = null;
       state.folderData = null;
-      // The open mixset is gone (deleted or merged): its address is replaced by Home.
-      if (state.view === 'folder') navigate('#/', { replace: true });
+      if (state.view === 'folder') navigate(local?.count ? `#/local/${encodeURIComponent(local.name)}` : '#/', { replace: true });
     } else {
       const result = await folderRequest;
       if (state.activeFolderId === id) {
@@ -362,10 +362,10 @@ function renderFolder() {
   const data = state.folderData;
   const folder = data.folder;
   const shown = filesWithPcTracks(data);
-  const pcCount = shown.filter(file => file.local).length;
-  const count = folder.localOnly ? shown.length : folder.fileCount;
-  const bytes = folder.localOnly ? shown.reduce((sum, file) => sum + file.size, 0) : folder.sizeBytes;
-  $('#folderView').classList.toggle('pc-only-folder', Boolean(folder.localOnly));
+  const count = shown.length;
+  const bytes = shown.reduce((sum, file) => sum + (file.size || 0), 0);
+  $('#folderView').classList.toggle('pc-only-folder', Boolean(folder.localOnly || data.pcFallback));
+  $('#pcSyncFilter').hidden = !desktop.info?.trackInventory || !desktop.info.libraryPath;
   $('#folderArt').disabled = Boolean(folder.localOnly);
   $('#pcOpenMixset').hidden = !desktop.bridge?.openMixsetFolder && !folder.localOnly;
   const upload = $('#pcUploadMixset');
@@ -375,7 +375,8 @@ function renderFolder() {
   if (folder.localOnly) $('#recommendSection').hidden = true;
   // Mix mode: the length of the whole mix, not the sum of the tracks.
   const mixLength = folder.mix?.enabled && !state.searchText.trim() ? mixTimes(visibleFiles().filter(file => file.duration)).total : null;
-  const subtitle = [`${count}곡`, !folder.localOnly && pcCount ? `PC 미동기화 ${pcCount}곡` : '', mixLength != null ? `믹스 ${totalDurationLabel([{ duration: mixLength }])}` : totalDurationLabel(data.files), formatBytes(bytes),
+  const pcWarning = desktop.scanError || (pcTrackSource(folder) && desktop.trackError?.name === pcTrackSource(folder) ? desktop.trackError.message : '');
+  const subtitle = [`${count}곡`, pcWarning || (data.pcFallback ? '오프라인 · PC 파일 표시 중' : ''), mixLength != null ? `믹스 ${totalDurationLabel([{ duration: mixLength }])}` : totalDurationLabel(shown), formatBytes(bytes),
     folder.storing ? `업로드 정리 중 ${folder.storing}곡` : '', folder.analyzingCount ? `BPM·키 분석 중 ${folder.analyzingCount}곡` : '', folder.mixAnalyzing ? `곡 분석 중 ${folder.mixAnalyzing}곡` : '', folder.failedCount ? `다운로드 실패 ${folder.failedCount}곡` : '']
     .filter(Boolean).join(' · ');
   const coverUrls = folderCoverUrls(folder);
@@ -401,6 +402,7 @@ function renderFolder() {
   syncPlaybackLocks();
   if (state.sortFolderId !== folder.id) {
     state.sortFolderId = folder.id;
+    $('#pcSyncFilter').value = 'all';
     state.sort = { key: SORTERS[folder.sort?.key] ? folder.sort.key : 'default', dir: folder.sort?.dir === -1 ? -1 : 1 };
     syncSortControls();
   }
@@ -457,25 +459,49 @@ function sortFiles(files) {
   });
 }
 function filesWithPcTracks(data) {
+  if (!desktop.bridge || !desktop.info?.libraryPath) return data.files;
   const local = pcTrackFiles(data.folder);
-  if (!local.length) return data.files;
-  const filesById = new Map(data.files.map(file => [file.id, file]));
-  const replacements = new Map();
-  const waiting = [];
-  for (const file of local) {
-    const remote = filesById.get(file.serverFileId);
-    if (remote && !file.editPending) continue;
-    const pcStatus = pcTrackStatus(file, data.folder, filesById);
-    const row = { ...file, pcStatus, canTrashLocal: pcStatus === 'PC에만 보관' && Boolean(desktop.bridge?.trashRetainedTrack) };
-    if (remote && file.fields) {
-      if (!Object.hasOwn(file.fields, 'name')) { row.name = remote.name; row.title = remote.title; }
-      if (!Object.hasOwn(file.fields, 'artist')) row.artist = remote.artist;
-      if (!file.coverEdited) row.coverUrl = remote.coverUrl;
+  const { folder } = data;
+  const item = localItemOf(folder.id);
+  const live = desktop.sync?.folders?.[folder.id];
+  const ids = new Set(data.files.map(file => file.id));
+  const recorded = new Set(item?.recordedIds || []);
+  const present = new Set(local.map(file => file.recordedFileId));
+  const preferred = preferredPcTracks(local);
+  const matched = new Set();
+  const unavailable = desktop.scanError || item?.unavailable || (item && desktop.trackError?.name === item.name);
+  const loading = item && desktop.trackSnapshot?.name !== item.name;
+  const linked = data.files.map(file => {
+    const pc = preferred.get(file.id);
+    const activity = live?.remote?.[file.id];
+    if (pc) matched.add(pc.id);
+    const pcKind = unavailable || loading ? 'unavailable' : activity?.kind ||
+      (pc?.editPending ? 'edit' : pc ? 'synced' : recorded.has(file.id) && !present.has(file.id) ? 'removed' : 'cloud');
+    const row = { ...file, pcKind, pcStatus: PC_STATUS[pcKind], pcDetail: activity?.message, pcAvailable: Boolean(pc) && !unavailable };
+    if (pc?.editPending) {
+      const fields = pc.fields || {};
+      if (Object.hasOwn(fields, 'name')) Object.assign(row, { name: pc.name, title: pc.title });
+      if (Object.hasOwn(fields, 'artist')) row.artist = pc.artist;
+      if (pc.coverEdited) row.coverUrl = pc.coverUrl;
     }
-    if (remote) replacements.set(remote.id, row);
-    else waiting.push(row);
-  }
-  return [...data.files.map(file => replacements.get(file.id) || file), ...waiting];
+    return row;
+  });
+  const pcRows = local.filter(file => !matched.has(file.id)).map(file => {
+    const activity = live?.local?.[file.relative];
+    let pcKind;
+    if (unavailable) pcKind = 'unavailable';
+    else if (activity) pcKind = activity.kind;
+    else if (data.pcFallback && file.recordedFileId) pcKind = 'synced';
+    else if (file.recordedFileId && !ids.has(file.recordedFileId)) pcKind = 'retained';
+    else if (file.serverFileId) pcKind = 'copy';
+    else if (file.recordedFileId) pcKind = 'modified';
+    else if (!file.size) pcKind = 'error';
+    else if (folder.localOnly || desktop.info.autoSync === false) pcKind = 'unlinked';
+    else pcKind = 'waiting';
+    return { ...file, pcKind, pcStatus: PC_STATUS[pcKind], pcDetail: activity?.message || (!file.size ? '파일이 비어 있습니다.' : file.relative), pcAvailable: !unavailable && file.size > 0,
+      canTrashLocal: pcKind === 'retained' && Boolean(desktop.bridge?.trashRetainedTrack) };
+  });
+  return [...linked, ...pcRows];
 }
 function visibleFiles({ includeLocal = false } = {}) {
   const data = state.folderData;
@@ -577,22 +603,28 @@ function sortHeader(key, label, extra = '') {
 function renderTracks() {
   const data = state.folderData;
   const ordering = Boolean(data.folder.orderEnabled);
-  const files = visibleFiles({ includeLocal: true });
-  const failed = visibleFailedTracks();
-  const canDrag = ordering && !state.searchText.trim() && state.sort.key === 'default';
+  const filter = desktop.info?.trackInventory ? $('#pcSyncFilter').value : 'all';
+  const files = visibleFiles({ includeLocal: true }).filter(file => filter === 'all' ||
+    (filter === 'pc' ? file.pcAvailable : filter === 'cloud' ? ['cloud', 'removed', 'downloading'].includes(file.pcKind)
+      : filter === 'pending' ? ['waiting', 'unlinked', 'uploading', 'edit'].includes(file.pcKind)
+        : filter === 'retained' ? ['retained', 'copy'].includes(file.pcKind)
+          : ['error', 'conflict', 'modified', 'unavailable'].includes(file.pcKind)));
+  const failed = filter === 'all' ? visibleFailedTracks() : [];
+  const canDrag = filter === 'all' && ordering && !state.searchText.trim() && state.sort.key === 'default';
   // Mix mode shows the transition between each track and the next (in the order shown, which is also
   // the playback order). Not while searching, since then neighbours in the list are not neighbours.
-  const mixing = Boolean(data.folder.mix?.enabled) && !state.searchText.trim();
+  const mixing = filter === 'all' && Boolean(data.folder.mix?.enabled) && !state.searchText.trim();
   // Mix mode: each track's time is how long it plays in the mix.
   const times = mixing ? mixTimes(visibleFiles().filter(file => file.duration)) : null;
-  renderIfChanged('tracks', JSON.stringify([data.folder.id, files, failed, ordering, canDrag, state.sort, mixing && data.folder.mix, times && [...times.spans.values()].map(item => Math.round(item.span))]), () => {
+  const layout = files.map(({ pcKind, pcStatus, pcDetail, pcAvailable, ...file }) => file);
+  renderIfChanged('tracks', JSON.stringify([data.folder.id, filter, layout, failed, ordering, canDrag, state.sort, mixing && data.folder.mix, times && [...times.spans.values()].map(item => Math.round(item.span))]), () => {
     const list = $('#trackList');
     list.classList.toggle('ordering', canDrag);
     if (!files.length && !failed.length) {
       list.innerHTML = '';
       const empty = $('#emptyFiles');
       empty.hidden = false;
-      empty.innerHTML = state.searchText.trim()
+      empty.innerHTML = state.searchText.trim() || filter !== 'all'
         ? '<p>검색 결과가 없습니다.</p>'
         : `<p>아직 곡이 없습니다.</p>${data.folder.localOnly ? '' : '<button class="btn btn-primary" data-action="open-add">곡 추가</button>'}`;
       return;
@@ -601,13 +633,13 @@ function renderTracks() {
     const rows = files.map((file, index) => {
       const number = ordering ? (file.orderIndex || index + 1) : index + 1;
       return `
-      <div class="track${file.local ? ' pc-track' : ''}${file.work ? ' is-working' : ''}" data-file-id="${escapeHtml(file.id)}" tabindex="0" role="button" aria-label="${escapeHtml(file.title)} 재생${file.work ? ` (${escapeHtml(file.work.label)} ${file.work.percent}%)` : ''}">
+      <div class="track${file.local ? ' pc-track' : ''}${file.work ? ' is-working' : ''}" data-file-id="${escapeHtml(file.id)}"${file.pcKind ? ` data-sync-state="${escapeHtml(file.pcKind)}"` : ''} tabindex="0" role="button" aria-label="${escapeHtml(file.title)} 재생${file.work ? ` (${escapeHtml(file.work.label)} ${file.work.percent}%)` : ''}">
         <div class="num"><span class="index">${number}</span><span class="play-glyph">${ICONS.play}</span><span class="eq"><i></i><i></i><i></i></span></div>
         <div class="t-main">
           ${coverThumb(file.coverUrl ? [file.coverUrl] : [])}
           <div class="t-text">
             <div class="t-title" title="${escapeHtml(file.name)}">${escapeHtml(file.title)}</div>
-            <div class="t-artist${file.local ? ' pc-track-meta' : ''}">${file.local ? `${file.artist ? `<span class="pc-track-artist">${escapeHtml(file.artist)}</span>` : ''}<span class="pc-track-status">${escapeHtml(file.pcStatus)}</span>` : escapeHtml(file.artist || 'Anonymous Artist')}</div>
+            <div class="t-artist${file.pcStatus ? ' pc-track-meta' : ''}">${file.pcStatus ? `${file.artist ? `<span class="pc-track-artist">${escapeHtml(file.artist)}</span>` : ''}<span class="pc-track-status" title="${escapeHtml(file.pcDetail || file.pcStatus)}">${escapeHtml(file.pcStatus)}</span>` : escapeHtml(file.artist || 'Anonymous Artist')}</div>
             ${file.work ? `<div class="work-progress" data-percent="${file.work.percent}"><span class="work-bar"><i></i></span><span class="work-label">${escapeHtml(file.work.label)} ${file.work.percent}%</span></div>` : ''}
           </div>
         </div>
@@ -636,6 +668,20 @@ function renderTracks() {
       </div>` : ''}${rows}${failedSection}`;
     dj.colorChips(list);
   });
+  if (desktop.bridge) {
+    const updated = new Map(files.map(file => [file.id, file]));
+    for (const row of $$('#trackList .track[data-sync-state]')) {
+      const file = updated.get(row.dataset.fileId);
+      const status = row.querySelector('.pc-track-status');
+      if (!file?.pcStatus || !status) continue;
+      const title = file.pcDetail || file.pcStatus;
+      if (row.dataset.syncState !== file.pcKind) {
+        row.dataset.syncState = file.pcKind;
+        status.textContent = file.pcStatus;
+      }
+      if (status.title !== title) status.title = title;
+    }
+  }
   updatePlayingState();
   // Mix mode keeps the hot cues on the mix (after analysis, and whenever a transition changes).
   // Progress bars: their width is set through the DOM (the page's policy blocks inline styles).
@@ -1190,6 +1236,9 @@ async function showFolder(id) {
     void loadRecommendations(false);
   } catch (error) {
     if (state.activeFolderId !== id) return;
+    if (desktop.offlineShown && state.folderData?.folder.id === id) return;
+    const local = localItemOf(id);
+    if (local?.count) return navigate(`#/local/${encodeURIComponent(local.name)}`, { replace: true });
     toast(error.message, 'error');
     state.activeFolderId = null;
     state.folderData = null;

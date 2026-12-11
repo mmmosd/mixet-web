@@ -23,6 +23,8 @@ const desktop = {
   addSources: [],
   conflict: null,
   scanTimer: null,
+  scanRequest: 0,
+  scanError: '',
   trackSnapshot: null,
   trackRequest: 0,
   // The import dialog used as one mixset's settings (format and analysis it is kept in).
@@ -47,23 +49,29 @@ function desktopRate(bytesPerSecond) {
 /* ---------- The PC library on the mixset page ---------- */
 async function refreshLocal() {
   if (!desktop.bridge) return;
-  desktop.info = await desktop.bridge.info();
-  desktop.sync = desktop.info.syncStatus || null;
-  // The app (0.3.0+) already knows the connection failed before this page loaded.
-  if (desktop.info.online === false && !desktop.offlineShown) {
-    desktop.offlineShown = true;
-    onDesktopEvent({ type: 'connection', online: false });
-  }
+  const request = ++desktop.scanRequest;
+  const previous = desktop.info?.libraryPath;
+  let changed = false;
   try {
-    // System folders and folders without music are not mixsets (older apps listed them too).
-    desktop.items = (desktop.info.libraryPath ? await desktop.bridge.scanLibrary() : [])
+    const info = await desktop.bridge.info();
+    const items = (info.libraryPath ? await desktop.bridge.scanLibrary() : [])
       .filter(item => item.folderId || (item.count > 0 && !SYSTEM_FOLDER.test(item.name)));
-  } catch (error) {
-    desktop.items = [];
-    toast(desktopError(error), 'error');
+    if (request !== desktop.scanRequest) return;
+    changed = !desktop.libraryScanned || previous !== info.libraryPath || Boolean(desktop.scanError) || JSON.stringify(items) !== JSON.stringify(desktop.items);
+    desktop.items = items;
+    desktop.info = info;
+    desktop.sync ||= info.syncStatus || null;
+    desktop.scanError = '';
+    if (info.online === false && !desktop.offlineShown) onDesktopEvent({ type: 'connection', online: false });
+  } catch {
+    if (request !== desktop.scanRequest) return;
+    if (!desktop.info) desktop.info = await desktop.bridge.info().catch(() => ({}));
+    if (request !== desktop.scanRequest) return;
+    changed = !desktop.scanError;
+    desktop.scanError = 'PC 저장 경로를 읽을 수 없습니다.';
   }
   desktop.libraryScanned = true;
-  touchLocal();
+  if (changed) touchLocal();
   await refreshPcTracks();
 }
 // Something about the PC library changed: the mixset page and the sidebar draw again.
@@ -91,27 +99,53 @@ function pcTrackSource(folder = state.folderData?.folder) {
 }
 function pcTrackFiles(folder = state.folderData?.folder) {
   const source = pcTrackSource(folder);
-  return source && desktop.trackSnapshot?.name === source ? desktop.trackSnapshot.files : [];
+  return source && desktop.trackSnapshot?.name === source && desktop.trackSnapshot.root === desktop.info?.libraryPath ? desktop.trackSnapshot.files : [];
 }
 function pcEditPath(file) {
   if (file.local) return file.id;
   if (!desktop.info?.trackCoverSync || desktop.info.autoSync === false) return '';
-  return pcTrackFiles().find(track => track.serverFileId === file.id)?.id || '';
+  return preferredPcTracks(pcTrackFiles()).get(file.id)?.id || '';
 }
-function pcTrackStatus(file, folder, filesById) {
-  if (file.editPending) return '수정 동기화 대기';
-  if (file.recordedFileId) return filesById.has(file.recordedFileId) ? 'PC 수정본' : 'PC에만 보관';
-  if (folder.localOnly || desktop.info?.autoSync === false) return '업로드 안 됨';
-  return desktop.sync?.folders?.[folder.id]?.kind === 'error' ? '업로드 재시도 대기' : '업로드 대기';
+function preferredPcTracks(files) {
+  const best = new Map();
+  for (const file of files) {
+    if (!file.serverFileId) continue;
+    const previous = best.get(file.serverFileId);
+    if (!previous || (file.receiptPriority || 0) > (previous.receiptPriority || 0)) best.set(file.serverFileId, file);
+  }
+  return best;
+}
+const PC_STATUS = {
+  synced: 'PC에 있음', cloud: '서버에만 있음', removed: '이 PC에서 제거됨', waiting: '업로드 대기',
+  unlinked: '업로드 안 됨', retained: 'PC에만 보관', copy: 'PC 사본', modified: 'PC 수정본',
+  edit: '수정 동기화 대기', conflict: '동기화 충돌', error: '동기화 재시도 대기',
+  uploading: '업로드 중', downloading: '받는 중', unavailable: 'PC 상태 확인 불가'
+};
+function pcSyncCounts(folder, item) {
+  const ids = folder.syncFileIds && new Set(folder.syncFileIds);
+  if (!ids || !item?.trackRefs) return null;
+  const available = new Set();
+  let pending = 0;
+  let retained = 0;
+  for (const [id, valid] of item.trackRefs) {
+    if (!id) pending += 1;
+    else if (!ids.has(id)) retained += 1;
+    else if (valid) available.add(id);
+  }
+  const recorded = new Set(item.recordedIds || []);
+  const present = new Set(item.trackRefs.map(([id]) => id));
+  const removed = folder.syncFileIds.filter(id => !present.has(id) && recorded.has(id)).length;
+  return { pending, retained, removed, missing: ids.size - available.size };
 }
 function serverMixsetFor(name) {
+  if (desktop.offlineShown && state.folderData?.pcFallback) return null;
   return state.cloud?.folders.find(folder => localItemOf(folder.id)?.name === name);
 }
 async function refreshPcTracks() {
   if (!desktop.info?.localPlayback || state.view !== 'folder' || !state.folderData) return;
   const { folder } = state.folderData;
   const name = pcTrackSource(folder);
-  if (!name) return;
+  if (!name || desktop.scanError) return;
   if (folder.localOnly) {
     const remote = serverMixsetFor(name);
     if (remote) {
@@ -120,16 +154,18 @@ async function refreshPcTracks() {
     }
   }
   const request = ++desktop.trackRequest;
+  const root = desktop.info.libraryPath;
   const base = `/api/local/mixsets/${encodeURIComponent(name)}/tracks`;
   try {
     const { files } = await api(base);
-    if (request !== desktop.trackRequest || state.view !== 'folder' || folder.id !== state.folderData?.folder.id || name !== pcTrackSource()) return;
-    desktop.trackSnapshot = { name, files: files.map(file => ({ ...file, local: true, pcMixsetName: name, pcFolderId: folder.localOnly ? '' : folder.id })) };
+    if (request !== desktop.trackRequest || state.view !== 'folder' || folder.id !== state.folderData?.folder.id || name !== pcTrackSource() || root !== desktop.info.libraryPath) return;
+    desktop.trackSnapshot = { name, root, files: files.map(file => ({ ...file, local: true, pcMixsetName: name, pcFolderId: folder.localOnly ? '' : folder.id })) };
+    desktop.trackError = null;
     renderApp();
     refreshPlayingMetadata();
-  } catch {
-    if (request === desktop.trackRequest && desktop.trackSnapshot?.name === name) {
-      desktop.trackSnapshot = null;
+  } catch (error) {
+    if (request === desktop.trackRequest && name === pcTrackSource() && root === desktop.info.libraryPath) {
+      desktop.trackError = { name, message: error.message };
       renderApp();
     }
   }
@@ -161,16 +197,20 @@ function syncState(folder, item) {
   }
   if (job?.status === 'queued') return { key: 'queued', label: '업로드 대기', short: '업로드 대기', tone: 'busy' };
   if (job?.status === 'failed') return { key: 'failed', label: '업로드 실패', short: '업로드 실패', tone: 'bad', detail: job.error || '' };
+  if (desktop.scanError || item?.unavailable) return { key: 'unavailable', label: 'PC 상태 확인 불가', short: 'PC 확인 불가', tone: 'muted' };
   if (item && !folder) return { key: 'local', label: '업로드 안 됨', short: '업로드 안 됨', tone: 'warn', detail: '이 PC에만 있는 믹셋' };
   if (!item) return { key: 'remote', label: 'PC에 없음', short: 'PC에 없음', tone: 'muted', detail: '받으면 이 PC에서도 쓸 수 있습니다' };
   const live = desktop.sync?.folders?.[folder.id];
   if (live?.kind === 'conflict') return { key: 'conflict', label: `동기화 충돌 ${live.count}곡`, short: '충돌 확인', tone: 'warn' };
   if (live?.kind === 'error') return { key: 'sync-error', label: '동기화 재시도 예정', short: '동기화 재시도', tone: 'bad', detail: live.message };
-  const missingUp = Math.max(0, item.count - item.uploaded);
-  const missingDown = Math.max(0, (folder.fileCount || 0) - item.uploaded);
-  if (missingUp) return { key: 'pending', label: `업로드 안 된 곡 ${missingUp}`, short: `업로드 안 된 곡 ${missingUp}`, tone: 'warn', missingDown };
-  if (missingDown) return { key: 'behind', label: `PC에 없는 곡 ${missingDown}`, short: `PC에 없는 곡 ${missingDown}`, tone: 'muted' };
-  return { key: 'synced', label: 'PC에 있음', short: '', tone: 'ok' };
+  const exact = pcSyncCounts(folder, item);
+  const missingUp = exact?.pending ?? Math.max(0, item.count - item.uploaded);
+  const missingDown = exact?.missing ?? Math.max(0, (folder.fileCount || 0) - item.uploaded);
+  const detail = exact?.retained ? `PC에만 보관 ${exact.retained}곡` : '';
+  if (missingUp) return { key: 'pending', label: `업로드 안 된 곡 ${missingUp}`, short: `업로드 안 된 곡 ${missingUp}`, tone: 'warn', detail, missingDown };
+  if (live?.kind === 'syncing') return { key: 'syncing', label: '동기화 중', short: '동기화 중', tone: 'busy', detail };
+  if (missingDown) return { key: 'behind', label: `PC에 없는 곡 ${missingDown}`, short: `PC에 없는 곡 ${missingDown}`, tone: 'muted', detail };
+  return { key: 'synced', label: 'PC에 있음', short: '', tone: 'ok', detail };
 }
 const ICON_SYNC = {
   remote: '<path d="M6.5 19a4.5 4.5 0 0 1-.4-9A6 6 0 0 1 17.7 8.6 5 5 0 0 1 17.5 19zm5.5-2 4-4h-3V9h-2v4H8z"/>',
@@ -243,6 +283,7 @@ function renderLocalHead() {
   bar.innerHTML = parts.length ? `<span>${escapeHtml(parts.join(' · '))}</span>${waiting.length ? `<button class="btn btn-primary btn-small" data-desktop="upload-waiting">모두 업로드</button>` : ''}` : '';
 }
 function syncStatusText() {
+  if (desktop.scanError) return desktop.scanError;
   if (!desktop.bridge?.setAutoSync || !desktop.info?.autoSync) return '';
   if (desktop.sync?.error) return `동기화 대기 · ${desktop.sync.error}`;
   if (desktop.sync?.running) return '실시간 동기화 중';
@@ -268,13 +309,13 @@ function onDesktopEvent(event) {
       desktop.scanTimer = null;
       void refreshLocal();
     }, 70);
-    requestSyncRefresh();
+    if (event.remote) requestSyncRefresh();
   } else if (event.type === 'server-changed') {
     requestSyncRefresh();
   } else if (event.type === 'live-sync') {
     desktop.sync = event;
     renderAutoSyncSetting();
-    touchLocal();
+    renderLocalThrottled();
   } else if (event.type === 'progress') {
     if (event.finished) return;
     desktop.transfer = event;
@@ -420,23 +461,27 @@ function updateImportOptions() {
 async function runImport(folderIds, options) {
   closeModal($('#importModal'));
   let pulled = 0;
+  let received = false;
   for (const folderId of folderIds) {
     const result = await downloadWithConflicts(folderId, options);
     if (!result) continue;
-    pulled += result.downloaded;
+    received = true;
+    pulled += result.downloaded || 0;
     if (result.failed?.length) toast(`${result.failed.length}곡을 받지 못했습니다: ${result.failed[0].error}`, 'error');
+    if (result.conflicts?.length) toast(`경로 충돌 ${result.conflicts.length}곡 · 같은 이름의 폴더나 파일을 확인하세요.`, 'error');
   }
   desktop.transfer = null;
   renderTransfer();
-  toast(`${FORMAT_LABEL[options.format] || ''} 형식으로 받기 완료 · ${pulled}곡 받음`);
+  if (received && pulled) toast(`${FORMAT_LABEL[options.format] || ''} 형식으로 ${pulled}곡 받음`);
   await refreshLocal();
 }
 // A download that hits conflicts asks the user, then runs again with the answers.
 async function downloadWithConflicts(folderId, options) {
   try {
     let result = await desktop.bridge.download(folderId, options);
-    if (result.conflicts?.length) {
-      const resolutions = await askConflicts(localItemOf(folderId)?.name || '', result.conflicts);
+    const conflicts = result.conflicts?.filter(item => !item.blocked);
+    if (conflicts?.length) {
+      const resolutions = await askConflicts(localItemOf(folderId)?.name || '', conflicts);
       if (!resolutions) return null;
       result = await desktop.bridge.download(folderId, { ...options, resolutions });
     }
@@ -695,6 +740,8 @@ document.addEventListener('change', event => {
       .finally(() => { event.target.disabled = false; renderAutoSyncSetting(); });
   } else if (event.target.id === 'pcFormatSelect') {
     void changePcFormat(event.target);
+  } else if (event.target.id === 'pcSyncFilter') {
+    renderTracks();
   } else if (event.target.id === 'importAll') {
     $$('#importList input').forEach(input => { input.checked = event.target.checked; });
     updateImportOptions();
@@ -727,6 +774,7 @@ if (desktop.bridge) {
   document.documentElement.classList.add('is-desktop');
   desktop.bridge.on(onDesktopEvent);
   void refreshLocal();
+  setInterval(() => { if (state.authenticated && !document.hidden) void refreshLocal(); }, 5000);
   // Drops onto the mixset page (or the add dialog) become a new PC mixset; inside an open mixset the
   // page's own drop handler (upload into that mixset) stays.
   const dropTarget = () => (state.view === 'home' && !state.activeFolderId) || !$('#localAddModal').hidden;

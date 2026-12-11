@@ -192,6 +192,14 @@
               <option value="both">모두 사용</option>
             </select>
           </label>
+          <select id="pcSyncFilter" class="input input-small desktop-only" aria-label="동기화 상태 필터" hidden>
+            <option value="all">전체 파일</option>
+            <option value="pc">PC에서 사용 가능</option>
+            <option value="cloud">서버에만 있음</option>
+            <option value="pending">업로드·수정 대기</option>
+            <option value="retained">PC 보관본</option>
+            <option value="problem">동기화 문제</option>
+          </select>
           <button id="cuePresetButton" class="chip-button" type="button" data-action="cue-settings" hidden title="핫 큐 자동 지정 설정">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h2v18H5zm4 2h10l-2 4 2 4H9z"/></svg>
             <span>핫 큐 · <b id="cuePresetLabel">프레이즈</b></span>
