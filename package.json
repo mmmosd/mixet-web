@@ -1,6 +1,6 @@
 {
   "name": "mixet",
-  "version": "4.44.0",
+  "version": "4.44.4",
   "private": true,
   "description": "mixet: private self-hosted music library with track analysis and mixset ordering.",
   "type": "module",

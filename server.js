@@ -63,7 +63,7 @@ const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const COOKIE_SECURE = /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE || 'false');
 // Idle timeout. The cookie itself is a browser-session cookie, so the password is asked again after the browser closes.
 const SESSION_TTL_MS = intEnv('SESSION_IDLE_HOURS', 12, 1, 720) * 60 * 60 * 1000;
-const APP_VERSION = '4.44.0';
+const APP_VERSION = '4.44.4';
 const TAGGABLE_EXTENSIONS = new Set(['.mp3', '.flac', '.ogg', '.opus']);
 const COVER_TAG_EXTENSIONS = new Set(['.mp3', '.flac', '.m4a']);
 const MAX_ACTIVE_DOWNLOADS = intEnv('MAX_ACTIVE_DOWNLOADS', 3, 1, 8);
@@ -734,6 +734,88 @@ async function embeddedCoverOf(sourcePath) {
   await fsp.rm(raw, { force: true }).catch(() => {});
   return squared || '';
 }
+
+function checkAudioReplacement(folderId, replace, hash) {
+  const file = fileById(replace.fileId);
+  if (file?.folderId !== folderId) throw Object.assign(new Error('교체할 곡을 찾을 수 없습니다.'), { status: 404 });
+  if ([file.hash, file.uploadSha256].includes(hash)) return { file, duplicate: true };
+  if (file.hash !== replace.base) {
+    throw Object.assign(new Error('서버 음원도 변경되었습니다. 기존 곡과 PC 파일을 확인하세요.'), { status: 409 });
+  }
+  return { file, duplicate: false };
+}
+
+async function replaceUploadedAudio(sourcePath, folderId, ext, incoming, tags) {
+  const { replace, hash, audioHash } = incoming;
+  let storageName;
+  let cover;
+  let committed = false;
+  try {
+    const before = checkAudioReplacement(folderId, replace, hash);
+    if (before.duplicate) return before;
+    if (path.extname(before.file.storageName).toLowerCase() !== ext || !audioHash) throw new Error('같은 음원 형식의 정상 파일로만 교체할 수 있습니다.');
+    if (findDuplicate(folderId, incoming, before.file.id)) throw new Error('이 음원은 이미 믹셋의 다른 곡에 있습니다.');
+    if (!hasStorageCapacity(incoming.size)) throw new Error('서버 저장 공간이 부족합니다.');
+    const revisionId = uid();
+    storageName = `${revisionId}${ext}`;
+    await moveFile(sourcePath, path.join(FILES_DIR, storageName));
+    const coverSize = incoming.coverPath ? await fsp.stat(incoming.coverPath).then(item => item.size, () => 0) : 0;
+    if (!hasStorageCapacity(incoming.size + coverSize)) throw new Error('서버 저장 공간이 부족합니다.');
+    if (coverSize) cover = await storeCover(incoming.coverPath, revisionId);
+    const { file, duplicate } = checkAudioReplacement(folderId, replace, hash);
+    if (duplicate) return { file, duplicate };
+    if (findDuplicate(folderId, incoming, file.id)) throw new Error('이 음원은 이미 믹셋의 다른 곡에 있습니다.');
+    if (!hasStorageCapacity(incoming.size + (cover?.coverSize || 0))) throw new Error('서버 저장 공간이 부족합니다.');
+
+    const original = { ...file };
+    const sameAudio = audioHash === file.audioHash;
+    // Old audio remains recoverable without adding a second row to the active playlist.
+    const previous = { ...original, id: revisionId, coverStorageName: '', coverSize: 0, coverSquare: false };
+    const backup = { kind: 'track', id: uid(), deletedAt: nowIso(), folderId, files: [previous] };
+    if (!sameAudio) cancelTrackAnalysis([file.id]);
+    Object.assign(file, {
+      storageName, hash, audioHash, size: incoming.size, duration: incoming.duration,
+      uploadSignature: incoming.uploadSignature, uploadSha256: hash, tagsWritten: false,
+      ...(cover || {})
+    });
+    for (const key of ['title', 'artist', 'album', 'genre']) {
+      if (Object.hasOwn(tags, key) && (tags[key].trim() || key === 'album' || key === 'genre')) file[key] = tags[key].trim().slice(0, 180);
+    }
+    if (cover) {
+      // Keep the previous cover with its version. Each stored image has a separate path.
+      Object.assign(previous, { coverStorageName: original.coverStorageName, coverSize: original.coverSize, coverSquare: original.coverSquare });
+      file.coverUpdatedAt = nowIso();
+      delete file.coverRemoved;
+    }
+    if (tags.date || tags.year) file.year = /^(\d{4})/.exec(tags.date || tags.year)?.[1] || '';
+    if (!sameAudio) {
+      for (const key of ['analysis', 'analysisError', 'gridAnalysis', 'gridFailed', 'beatGrid']) delete file[key];
+      if (incoming.analysis) file.analysis = incoming.analysis;
+      if (!file.hotCuesManual) delete file.hotCues;
+    }
+    state.trash.push(backup);
+    try { await persistState(); }
+    catch (error) {
+      if (fileById(file.id) === file && file.storageName === storageName) {
+        for (const key of Object.keys(file)) if (!(key in original)) delete file[key];
+        Object.assign(file, original);
+        state.trash = state.trash.filter(item => item !== backup);
+      } else committed = true;
+      throw error;
+    }
+    committed = true;
+    if (!isAnalyzed(file)) enqueueAnalysis(file.id);
+    else enqueueEnergy(file.id);
+    const folder = folderById(folderId);
+    if (folder) queueMissingGrids(folder);
+    return { file, duplicate: false };
+  } finally {
+    if (incoming.coverPath) await fsp.rm(incoming.coverPath, { force: true }).catch(() => {});
+    if (!committed && storageName) await fsp.rm(path.join(FILES_DIR, storageName), { force: true }).catch(() => {});
+    if (!committed && cover) await fsp.rm(path.join(COVERS_DIR, cover.coverStorageName), { force: true }).catch(() => {});
+  }
+}
+
 async function storeAudioFile(sourcePath, folderId, desiredName, source = 'upload', metadata = {}) {
   const folder = folderById(folderId);
   if (!folder) throw new Error('대상 믹셋 폴더가 존재하지 않습니다.');
@@ -755,6 +837,7 @@ async function storeAudioFile(sourcePath, folderId, desiredName, source = 'uploa
     title: metadata.title || probe.tags.title || nameSplit?.title || '',
     analysis: taggedAnalysis
   };
+  if (metadata.replace) return replaceUploadedAudio(sourcePath, folderId, ext, incoming, probe.tags);
   const duplicate = findDuplicate(folderId, incoming);
   if (duplicate) {
     mergePreferredMetadata(duplicate, incoming);
@@ -1116,6 +1199,7 @@ async function analyzeOne(id, priority) {
     await writeAudioTags(current).catch(error => console.error('태그 저장 실패:', error));
   } catch (error) {
     const current = fileById(id);
+    if (current?.storageName !== storageName) return;
     if (current && isAnalyzed(current)) {
       // Re-analysis failed: keep the previous result and do not retry it on every start.
       current.analysis.algorithmVersion = ANALYSIS_VERSION;
@@ -1123,6 +1207,9 @@ async function analyzeOne(id, priority) {
       current.analysisError = String(error.message || '분석 실패').slice(0, 180);
       if (current.source === 'link') await writeAudioTags(current).catch(() => {});
     }
+  } finally {
+    const current = fileById(id);
+    if (current && current.storageName !== storageName && !isAnalyzed(current) && !analysisQueue.includes(id)) analysisQueue.push(id);
   }
   schedulePersist();
 }
@@ -4045,9 +4132,12 @@ async function storeUpload({ item, folderId, uploadId, batch, index }) {
       tally.skipped += result.skipped;
     } else {
       const result = await storeAudioFile(item.path, folderId, item.originalname, 'upload', {
-        batchSeq: batch, playlistIndex: index, uploadSignature: uploadSignature(item.originalname, item.size), verifiedUploadHash: item.verifiedUploadHash
+        batchSeq: batch, playlistIndex: index, uploadSignature: uploadSignature(item.originalname, item.size),
+        verifiedUploadHash: item.verifiedUploadHash, replace: item.replace
       });
       tally.fileId = result.file.id;
+      tally.serverSha256 = result.file.hash;
+      tally.audioHash = result.file.audioHash;
       if (result.duplicate) tally.duplicates += 1;
       else tally.added += 1;
     }
@@ -4071,8 +4161,9 @@ async function storeUpload({ item, folderId, uploadId, batch, index }) {
 const SESSION_DIR = path.join(UPLOAD_TMP_DIR, 'sessions');
 fs.mkdirSync(SESSION_DIR, { recursive: true });
 const uploadSessions = new Map(); // id -> { folderId, name, size, sha256, path, busy }
-function sessionId(folderId, name, size, sha256) {
-  return crypto.createHash('sha1').update(`${folderId}\n${name}\n${size}${sha256 ? `\n${sha256}` : ''}`).digest('hex');
+function sessionId(folderId, name, size, sha256, replace) {
+  const target = replace ? `\n${replace.fileId}\n${replace.base}` : '';
+  return crypto.createHash('sha1').update(`${folderId}\n${name}\n${size}${sha256 ? `\n${sha256}` : ''}${target}`).digest('hex');
 }
 app.get('/api/folders/:id/manifest', (req, res) => {
   const folder = folderById(req.params.id);
@@ -4084,10 +4175,11 @@ app.get('/api/folders/:id/manifest', (req, res) => {
   res.json({
     folder: { id: folder.id, name: folder.name },
     rekordboxRevision,
+    supportsAudioReplace: true,
     files: files.map(file => ({
       id: file.id, name: file.name, size: file.size, sha256: file.hash || '', duration: Number(file.duration) || 0,
       title: file.title || '', artist: file.artist || '', tags: trackTags(file), coverUrl: trackCoverUrl(file),
-      uploadSignature: file.uploadSignature || '', uploadSha256: file.uploadSha256 || '',
+      uploadSignature: file.uploadSignature || '', uploadSha256: file.uploadSha256 || '', audioHash: file.audioHash || '',
       serato: /\.mp3$/i.test(file.name) ? seratoRevisions(file) : undefined,
       analyzing: analysisRunningIds.has(file.id) || analysisQueue.includes(file.id), createdAt: file.createdAt
     }))
@@ -4104,13 +4196,28 @@ app.post('/api/folders/:id/upload-sessions', async (req, res, next) => {
     if (!name || name.length > 240 || /[\u0000-\u001f/\\]/.test(name) || !isAudioName(name) && !/\.zip$/i.test(name)) return res.status(400).json({ error: '올릴 수 없는 파일 이름입니다.' });
     if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) return res.status(400).json({ error: '파일 크기가 올바르지 않습니다.' });
     if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) return res.status(400).json({ error: 'SHA-256 형식이 올바르지 않습니다.' });
-    const same = sha256 && folderFiles(folder.id).find(file => file.hash === sha256 || file.uploadSha256 === sha256);
-    if (same) return res.json({ duplicate: true, fileId: same.id, sha256 });
+    let replace;
+    let same;
+    if (req.body?.replace !== undefined) {
+      const { fileId, base } = req.body.replace || {};
+      if (!sha256 || typeof fileId !== 'string' || !/^[0-9a-f]{64}$/.test(base || '') || !isAudioName(name)) {
+        return res.status(400).json({ error: '교체할 곡과 파일 버전을 확인할 수 없습니다.' });
+      }
+      replace = { fileId, base };
+      let result;
+      try { result = checkAudioReplacement(folder.id, replace, sha256); }
+      catch (error) {
+        if (!error.status) throw error;
+        return res.status(error.status).json({ error: error.message });
+      }
+      if (result.duplicate) same = result.file;
+    } else same = sha256 && folderFiles(folder.id).find(file => file.hash === sha256 || file.uploadSha256 === sha256);
+    if (same) return res.json({ duplicate: true, fileId: same.id, sha256, serverSha256: same.hash, audioHash: same.audioHash });
     if (!hasStorageCapacity(size)) return res.status(507).json({ error: '서버 저장 공간이 부족합니다.' });
-    const id = sessionId(folder.id, name, size, sha256);
+    const id = sessionId(folder.id, name, size, sha256, replace);
     const filePath = path.join(SESSION_DIR, id);
     const offset = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
-    if (!uploadSessions.has(id)) uploadSessions.set(id, { folderId: folder.id, name, size, sha256, path: filePath, busy: false });
+    if (!uploadSessions.has(id)) uploadSessions.set(id, { folderId: folder.id, name, size, sha256, replace, path: filePath, busy: false });
     res.json({ id, offset: Math.min(offset, size) });
   } catch (error) { next(error); }
 });
@@ -4166,7 +4273,7 @@ app.post('/api/upload-sessions/:id/complete', async (req, res, next) => {
     const uploadId = String(req.body?.uploadId || '').slice(0, 64) || uid();
     const batchId = String(req.body?.batchId || uploadId).slice(0, 64);
     const index = Math.max(0, Math.min(1e9, Number(req.body?.index) || 0)) * 1000 + 1;
-    queueUpload({ item: { path: stored, originalname: session.name, size, verifiedUploadHash: hash }, folderId: session.folderId, uploadId, batch: uploadBatchSeq(batchId), index });
+    queueUpload({ item: { path: stored, originalname: session.name, size, verifiedUploadHash: hash, replace: session.replace }, folderId: session.folderId, uploadId, batch: uploadBatchSeq(batchId), index });
     res.status(202).json({ ok: true, uploadId });
   } catch (error) { next(error); } finally {
     if (locked) locked.busy = false;
@@ -4220,7 +4327,8 @@ app.get('/api/app/release', async (_req, res) => {
 app.get('/api/uploads/:id', (req, res) => {
   const tally = uploadTallies.get(String(req.params.id));
   if (!tally) return res.status(404).json({ error: '업로드를 찾을 수 없습니다.' });
-  res.json({ added: tally.added, duplicates: tally.duplicates, skipped: tally.skipped, errors: tally.errors.slice(0, 50), pending: tally.pending, fileId: tally.fileId });
+  res.json({ added: tally.added, duplicates: tally.duplicates, skipped: tally.skipped, errors: tally.errors.slice(0, 50), pending: tally.pending,
+    fileId: tally.fileId, serverSha256: tally.serverSha256, audioHash: tally.audioHash });
 });
 app.post('/api/folders/:id/uploads', (req, res, next) => {
   upload.array('files', MAX_UPLOAD_FILES)(req, res, async uploadError => {
@@ -4360,6 +4468,9 @@ app.patch('/api/files/:id', async (req, res, next) => {
     const file = fileById(req.params.id);
     if (!file) return res.status(404).json({ error: '파일을 찾을 수 없습니다.' });
     if (!requireFolderEdit(req, res, folderById(file.folderId))) return;
+    if (req.body?.expectedName !== undefined && req.body.expectedName !== file.name) {
+      return res.status(409).json({ error: '서버에서 파일 이름이 바뀌었습니다.' });
+    }
     // Any field may be sent on its own: the name (file name and title), the artist, and the album, genre
     // and year (track metadata, written into the file's tags as well).
     const hasName = req.body?.name !== undefined;
